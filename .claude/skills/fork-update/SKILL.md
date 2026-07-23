@@ -65,6 +65,21 @@ with `--enable multi_agent`). After any `codex` upgrade:
    spawn a subagent, confirm the child appears nested in the sidebar and its
    final answer lands in the child transcript.
 
+## C. Rebuild the desktop app (user's daily driver)
+
+After any update lands (either vector), rebuild and reinstall the desktop app —
+it bundles server + web, so code changes do NOT reach it until rebuilt:
+
+```powershell
+corepack pnpm@11.10.0 dist:desktop:artifact
+```
+
+Installer lands at `release\T3-Code-<version>-x64.exe`; run it to upgrade in
+place (unsigned — SmartScreen prompts once). Notes: uses `~/.t3/userdata`
+(migrations run automatically on first launch); WSL backend stays disabled
+unless a Linux node-pty prebuild is supplied via `--wsl-prebuild` /
+`T3CODE_DESKTOP_WSL_PREBUILD`.
+
 ## Verification (both vectors)
 
 Use pinned pnpm only — PATH pnpm is 9.x and breaks the lockfile:
