@@ -4,7 +4,7 @@ import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { describe } from "vite-plus/test";
-import { DEFAULT_MODEL, ThreadId } from "@t3tools/contracts";
+import { DEFAULT_MODEL, ThreadId, TurnId } from "@t3tools/contracts";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexRpc from "effect-codex-app-server/rpc";
 
@@ -18,6 +18,7 @@ import {
   hasConfiguredMcpServer,
   isRecoverableThreadResumeError,
   openCodexThread,
+  routeCodexNotification,
 } from "./CodexSessionRuntime.ts";
 const isCodexAppServerRequestError = Schema.is(CodexErrors.CodexAppServerRequestError);
 
@@ -286,6 +287,94 @@ describe("hasConfiguredMcpServer", () => {
       hasConfiguredMcpServer(["-c", 'mcp_servers.t3-code.url="http://127.0.0.1/mcp"']),
       true,
     );
+  });
+});
+
+describe("routeCodexNotification", () => {
+  it("registers subagents, forwards tagged lifecycle events, and suppresses child noise", () => {
+    const receiverTurns = new Map<string, ReturnType<typeof TurnId.make>>();
+    const parentTurnId = TurnId.make("parent-turn");
+    const route = (
+      notification: Parameters<typeof routeCodexNotification>[1],
+      turnId: ReturnType<typeof TurnId.make> | undefined,
+    ) => routeCodexNotification(receiverTurns, notification, turnId);
+
+    const spawn = route(
+      {
+        method: "item/completed",
+        params: {
+          threadId: "parent-thread",
+          turnId: "parent-turn",
+          completedAtMs: 1,
+          item: {
+            type: "subAgentActivity",
+            id: "spawn-1",
+            kind: "started",
+            agentThreadId: "child-thread",
+            agentPath: "/root/status_probe",
+          },
+        },
+      } as Parameters<typeof routeCodexNotification>[1],
+      parentTurnId,
+    );
+    NodeAssert.equal(spawn.suppress, false);
+    NodeAssert.equal(receiverTurns.get("child-thread"), parentTurnId);
+
+    const completed = route(
+      {
+        method: "turn/completed",
+        params: {
+          threadId: "child-thread",
+          turn: {
+            id: "child-turn",
+            items: [],
+            status: "completed",
+            error: null,
+          },
+        },
+      } as Parameters<typeof routeCodexNotification>[1],
+      TurnId.make("child-turn"),
+    );
+    NodeAssert.equal(completed.suppress, false);
+    NodeAssert.equal(completed.childConversationId, "child-thread");
+    NodeAssert.equal(completed.turnId, parentTurnId);
+
+    const answer = route(
+      {
+        method: "item/completed",
+        params: {
+          threadId: "child-thread",
+          turnId: "child-turn",
+          completedAtMs: 2,
+          item: {
+            type: "agentMessage",
+            id: "answer-1",
+            text: "DONE",
+            phase: "final_answer",
+          },
+        },
+      } as Parameters<typeof routeCodexNotification>[1],
+      TurnId.make("child-turn"),
+    );
+    NodeAssert.equal(answer.suppress, false);
+    NodeAssert.equal(answer.childConversationId, "child-thread");
+
+    const tokenUsage = route(
+      {
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: "child-thread",
+          turnId: "child-turn",
+          tokenUsage: {
+            total: { totalTokens: 2 },
+            last: { totalTokens: 2 },
+          },
+        },
+      } as Parameters<typeof routeCodexNotification>[1],
+      undefined,
+    );
+    NodeAssert.equal(tokenUsage.suppress, true);
+    NodeAssert.equal(tokenUsage.childConversationId, "child-thread");
   });
 });
 

@@ -295,6 +295,8 @@ describe.sequential("signRelayAgentActivityPublishProof", () => {
 
     const baseThread = {
       projectId,
+      parentThreadId: null,
+      agentRole: null,
       title: "Run remote agent",
       modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
       runtimeMode: "full-access",
@@ -434,6 +436,8 @@ describe.sequential("signRelayAgentActivityPublishProof", () => {
         const thread = {
           id: threadId,
           projectId,
+          parentThreadId: null,
+          agentRole: null,
           title: "Run remote agent",
           modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
           runtimeMode: "full-access",
@@ -589,6 +593,8 @@ describe.sequential("signRelayAgentActivityPublishProof", () => {
         const thread = {
           id: threadId,
           projectId,
+          parentThreadId: null,
+          agentRole: null,
           title: "Run remote agent",
           modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
           runtimeMode: "full-access",

@@ -461,6 +461,10 @@ export type UserInputResolvedPayload = typeof UserInputResolvedPayload.Type;
 
 const TaskStartedPayload = Schema.Struct({
   taskId: RuntimeTaskId,
+  parentTaskId: Schema.NullOr(RuntimeTaskId).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+    Schema.optionalKey,
+  ),
   description: Schema.optional(TrimmedNonEmptyStringSchema),
   taskType: Schema.optional(TrimmedNonEmptyStringSchema),
 });
@@ -468,7 +472,15 @@ export type TaskStartedPayload = typeof TaskStartedPayload.Type;
 
 const TaskProgressPayload = Schema.Struct({
   taskId: RuntimeTaskId,
+  parentTaskId: Schema.NullOr(RuntimeTaskId).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+    Schema.optionalKey,
+  ),
   description: TrimmedNonEmptyStringSchema,
+  phase: Schema.Literals(["running", "interrupted"]).pipe(
+    Schema.withDecodingDefault(Effect.succeed("running")),
+    Schema.optionalKey,
+  ),
   summary: Schema.optional(TrimmedNonEmptyStringSchema),
   usage: Schema.optional(Schema.Unknown),
   lastToolName: Schema.optional(TrimmedNonEmptyStringSchema),
@@ -477,6 +489,10 @@ export type TaskProgressPayload = typeof TaskProgressPayload.Type;
 
 const TaskCompletedPayload = Schema.Struct({
   taskId: RuntimeTaskId,
+  parentTaskId: Schema.NullOr(RuntimeTaskId).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+    Schema.optionalKey,
+  ),
   status: Schema.Literals(["completed", "failed", "stopped"]),
   summary: Schema.optional(TrimmedNonEmptyStringSchema),
   usage: Schema.optional(Schema.Unknown),

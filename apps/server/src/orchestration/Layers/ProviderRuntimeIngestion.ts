@@ -7,6 +7,7 @@ import {
   type OrchestrationMessage,
   type OrchestrationProposedPlanId,
   CheckpointRef,
+  EventId,
   isToolLifecycleItemType,
   ThreadId,
   type ThreadTokenUsageSnapshot,
@@ -1668,6 +1669,119 @@ const make = Effect.gen(function* () {
           ),
         ),
       ).pipe(Effect.asVoid);
+
+      if (
+        event.type === "task.started" ||
+        event.type === "task.progress" ||
+        event.type === "task.completed"
+      ) {
+        yield* Effect.gen(function* () {
+          const taskId = event.payload.taskId;
+          if (typeof taskId !== "string" || taskId.length === 0) {
+            return;
+          }
+
+          const childThreadId = ThreadId.make(`subagent:${thread.id}:${taskId}`);
+          const existingChild = yield* resolveThreadShell(childThreadId);
+          if (!existingChild) {
+            const candidateParentThreadId =
+              event.payload.parentTaskId === null || event.payload.parentTaskId === undefined
+                ? undefined
+                : ThreadId.make(`subagent:${event.threadId}:${event.payload.parentTaskId}`);
+            const parentThreadId =
+              candidateParentThreadId &&
+              (yield* resolveThreadShell(candidateParentThreadId)) !== undefined
+                ? candidateParentThreadId
+                : event.threadId;
+            const description =
+              event.type === "task.started" || event.type === "task.progress"
+                ? event.payload.description
+                : undefined;
+            const taskType = event.type === "task.started" ? event.payload.taskType : undefined;
+            yield* orchestrationEngine
+              .dispatch({
+                type: "thread.create",
+                commandId: yield* providerCommandId(event, "task-child-create"),
+                threadId: childThreadId,
+                projectId: thread.projectId,
+                parentThreadId,
+                agentRole: taskType ?? null,
+                title: description ?? taskType ?? `Subagent ${taskId}`,
+                modelSelection: thread.modelSelection,
+                runtimeMode: thread.runtimeMode,
+                interactionMode: thread.interactionMode,
+                branch: thread.branch,
+                worktreePath: thread.worktreePath,
+                createdAt: now,
+              })
+              .pipe(
+                Effect.catchTag("OrchestrationCommandInvariantError", (error) =>
+                  error.detail.includes("already exists") ? Effect.void : Effect.fail(error),
+                ),
+              );
+          }
+
+          yield* Effect.forEach(activities, (activity) =>
+            providerCommandId(event, "task-child-activity-append").pipe(
+              Effect.flatMap((commandId) =>
+                orchestrationEngine.dispatch({
+                  type: "thread.activity.append",
+                  commandId,
+                  threadId: childThreadId,
+                  activity: {
+                    ...activity,
+                    id: EventId.make(`child:${activity.id}`),
+                  },
+                  createdAt: activity.createdAt,
+                }),
+              ),
+            ),
+          ).pipe(Effect.asVoid);
+
+          const status =
+            event.type === "task.started"
+              ? "running"
+              : event.type === "task.progress"
+                ? event.payload.phase === "interrupted"
+                  ? "interrupted"
+                  : "running"
+                : event.payload.status === "completed"
+                  ? "ready"
+                  : event.payload.status === "failed"
+                    ? "error"
+                    : "stopped";
+          yield* orchestrationEngine.dispatch({
+            type: "thread.session.set",
+            commandId: yield* providerCommandId(event, "task-child-session-set"),
+            threadId: childThreadId,
+            session: {
+              threadId: childThreadId,
+              status,
+              providerName: event.provider,
+              ...(event.providerInstanceId !== undefined
+                ? { providerInstanceId: event.providerInstanceId }
+                : {}),
+              runtimeMode: thread.runtimeMode,
+              activeTurnId: null,
+              lastError:
+                event.type === "task.completed" && event.payload.status === "failed"
+                  ? (event.payload.summary ?? "Task failed")
+                  : null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("provider runtime ingestion failed to materialize task child", {
+              eventId: event.eventId,
+              eventType: event.type,
+              parentThreadId: thread.id,
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        );
+      }
     });
 
   const processDomainEvent = (_event: TurnStartRequestedDomainEvent) => Effect.void;

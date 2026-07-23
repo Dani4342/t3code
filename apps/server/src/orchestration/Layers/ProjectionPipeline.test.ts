@@ -175,6 +175,108 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
   );
 });
 
+it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("t3-thread-parent-preservation-")))(
+  "OrchestrationProjectionPipeline nested thread fields",
+  (it) => {
+    it.effect("preserves parent and agent role through meta update and archive upserts", () =>
+      Effect.gen(function* () {
+        const projectionPipeline = yield* OrchestrationProjectionPipeline;
+        const eventStore = yield* OrchestrationEventStore;
+        const sql = yield* SqlClient.SqlClient;
+        const createdAt = "2026-01-01T00:00:00.000Z";
+        const updatedAt = "2026-01-01T00:00:01.000Z";
+        const archivedAt = "2026-01-01T00:00:02.000Z";
+
+        yield* eventStore.append({
+          type: "thread.created",
+          eventId: EventId.make("evt-thread-parent-create"),
+          aggregateKind: "thread",
+          aggregateId: ThreadId.make("thread-child"),
+          occurredAt: createdAt,
+          commandId: CommandId.make("cmd-thread-parent-create"),
+          causationEventId: null,
+          correlationId: CommandId.make("cmd-thread-parent-create"),
+          metadata: {},
+          payload: {
+            threadId: ThreadId.make("thread-child"),
+            projectId: ProjectId.make("project-1"),
+            parentThreadId: ThreadId.make("thread-parent"),
+            agentRole: "reviewer",
+            title: "Child",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5-codex",
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        });
+        yield* eventStore.append({
+          type: "thread.meta-updated",
+          eventId: EventId.make("evt-thread-parent-meta"),
+          aggregateKind: "thread",
+          aggregateId: ThreadId.make("thread-child"),
+          occurredAt: updatedAt,
+          commandId: CommandId.make("cmd-thread-parent-meta"),
+          causationEventId: null,
+          correlationId: CommandId.make("cmd-thread-parent-meta"),
+          metadata: {},
+          payload: {
+            threadId: ThreadId.make("thread-child"),
+            title: "Updated child",
+            updatedAt,
+          },
+        });
+        yield* eventStore.append({
+          type: "thread.archived",
+          eventId: EventId.make("evt-thread-parent-archive"),
+          aggregateKind: "thread",
+          aggregateId: ThreadId.make("thread-child"),
+          occurredAt: archivedAt,
+          commandId: CommandId.make("cmd-thread-parent-archive"),
+          causationEventId: null,
+          correlationId: CommandId.make("cmd-thread-parent-archive"),
+          metadata: {},
+          payload: {
+            threadId: ThreadId.make("thread-child"),
+            archivedAt,
+            updatedAt: archivedAt,
+          },
+        });
+
+        yield* projectionPipeline.bootstrap;
+
+        const rows = yield* sql<{
+          readonly parentThreadId: string | null;
+          readonly agentRole: string | null;
+          readonly title: string;
+          readonly archivedAt: string | null;
+        }>`
+          SELECT
+            parent_thread_id AS "parentThreadId",
+            agent_role AS "agentRole",
+            title,
+            archived_at AS "archivedAt"
+          FROM projection_threads
+          WHERE thread_id = 'thread-child'
+        `;
+        assert.deepStrictEqual(rows, [
+          {
+            parentThreadId: "thread-parent",
+            agentRole: "reviewer",
+            title: "Updated child",
+            archivedAt,
+          },
+        ]);
+      }),
+    );
+  },
+);
+
 it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("t3-base-")))(
   "OrchestrationProjectionPipeline",
   (it) => {

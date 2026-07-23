@@ -821,6 +821,8 @@ const makeWsRpcLayer = (
             if (bootstrap?.createThread) {
               yield* orchestrationEngine.dispatch({
                 type: "thread.create",
+                parentThreadId: null,
+                agentRole: null,
                 commandId: yield* serverCommandId("bootstrap-thread-create"),
                 threadId: command.threadId,
                 projectId: bootstrap.createThread.projectId,

@@ -268,6 +268,8 @@ describe("ProviderRuntimeIngestion", () => {
     await Effect.runPromise(
       engine.dispatch({
         type: "thread.create",
+        parentThreadId: null,
+        agentRole: null,
         commandId: CommandId.make("cmd-thread-create"),
         threadId: ThreadId.make("thread-1"),
         projectId: asProjectId("project-1"),
@@ -932,6 +934,8 @@ describe("ProviderRuntimeIngestion", () => {
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.create",
+        parentThreadId: null,
+        agentRole: null,
         commandId: CommandId.make("cmd-thread-create-plan-source"),
         threadId: sourceThreadId,
         projectId: asProjectId("project-1"),
@@ -967,6 +971,8 @@ describe("ProviderRuntimeIngestion", () => {
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.create",
+        parentThreadId: null,
+        agentRole: null,
         commandId: CommandId.make("cmd-thread-create-plan-target"),
         threadId: targetThreadId,
         projectId: asProjectId("project-1"),
@@ -1120,6 +1126,8 @@ describe("ProviderRuntimeIngestion", () => {
       Effect.andThen(
         harness.engine.dispatch({
           type: "thread.create",
+          parentThreadId: null,
+          agentRole: null,
           commandId: CommandId.make("cmd-thread-create-plan-source-guarded"),
           threadId: sourceThreadId,
           projectId: asProjectId("project-1"),
@@ -1358,6 +1366,8 @@ describe("ProviderRuntimeIngestion", () => {
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.create",
+        parentThreadId: null,
+        agentRole: null,
         commandId: CommandId.make("cmd-thread-create-plan-source-unrelated"),
         threadId: sourceThreadId,
         projectId: asProjectId("project-1"),
@@ -1393,6 +1403,8 @@ describe("ProviderRuntimeIngestion", () => {
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.create",
+        parentThreadId: null,
+        agentRole: null,
         commandId: CommandId.make("cmd-thread-create-plan-target-unrelated"),
         threadId: targetThreadId,
         projectId: asProjectId("project-1"),
@@ -2844,9 +2856,10 @@ describe("ProviderRuntimeIngestion", () => {
     expect(activity?.tone).toBe("info");
   });
 
-  it("projects Codex task lifecycle chunks into thread activities", async () => {
+  it("projects task lifecycle activities to parent and deterministic child threads", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
+    const childThreadId = asThreadId("subagent:thread-1:turn-task-1");
 
     harness.emit({
       type: "task.started",
@@ -2857,7 +2870,39 @@ describe("ProviderRuntimeIngestion", () => {
       turnId: asTurnId("turn-task-1"),
       payload: {
         taskId: "turn-task-1",
-        taskType: "plan",
+        description: "Review the rollout",
+        taskType: "code-review",
+      },
+    });
+    await harness.drain();
+
+    const startedChild = await waitForThread(
+      harness.readModel,
+      (entry) =>
+        entry.parentThreadId === asThreadId("thread-1") &&
+        entry.agentRole === "code-review" &&
+        entry.title === "Review the rollout" &&
+        entry.session?.status === "running" &&
+        entry.activities.some((activity) => activity.id === "child:evt-task-started"),
+      2000,
+      childThreadId,
+    );
+    expect(startedChild.projectId).toBe(asProjectId("project-1"));
+    expect(startedChild.modelSelection.model).toBe("gpt-5-codex");
+    expect(startedChild.runtimeMode).toBe("approval-required");
+    expect(startedChild.interactionMode).toBe(DEFAULT_PROVIDER_INTERACTION_MODE);
+
+    harness.emit({
+      type: "task.started",
+      eventId: asEventId("evt-task-started"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-task-1"),
+      payload: {
+        taskId: "turn-task-1",
+        description: "Review the rollout",
+        taskType: "code-review",
       },
     });
 
@@ -2874,6 +2919,7 @@ describe("ProviderRuntimeIngestion", () => {
         summary: "Code reviewer is validating the desktop rollout chunks.",
       },
     });
+    await harness.drain();
 
     harness.emit({
       type: "task.completed",
@@ -2932,7 +2978,7 @@ describe("ProviderRuntimeIngestion", () => {
         : undefined;
 
     expect(started?.kind).toBe("task.started");
-    expect(started?.summary).toBe("Plan task started");
+    expect(started?.summary).toBe("code-review task started");
     expect(progress?.kind).toBe("task.progress");
     expect(progressPayload?.detail).toBe("Code reviewer is validating the desktop rollout chunks.");
     expect(progressPayload?.summary).toBe(
@@ -2945,6 +2991,199 @@ describe("ProviderRuntimeIngestion", () => {
         (entry: ProviderRuntimeTestProposedPlan) => entry.id === "plan:thread-1:turn:turn-task-1",
       )?.planMarkdown,
     ).toBe("# Plan title");
+
+    const snapshot = await harness.readModel();
+    const matchingChildren = snapshot.threads.filter((entry) => entry.id === childThreadId);
+    expect(matchingChildren).toHaveLength(1);
+    expect(
+      matchingChildren[0]?.activities.filter(
+        (activity) => activity.id === "child:evt-task-started",
+      ),
+    ).toHaveLength(1);
+    expect(matchingChildren[0]?.activities.map((activity) => activity.id)).toEqual(
+      expect.arrayContaining([
+        "child:evt-task-started",
+        "child:evt-task-progress",
+        "child:evt-task-completed",
+      ]),
+    );
+    expect(matchingChildren[0]?.session?.status).toBe("ready");
+    expect(matchingChildren[0]?.session?.providerName).toBe("codex");
+  });
+
+  it("lazily creates task children from progress or completed events", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+
+    harness.emit({
+      type: "task.progress",
+      eventId: asEventId("evt-task-progress-first"),
+      provider: ProviderDriverKind.make("claude"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      payload: {
+        taskId: "progress-first",
+        description: "Investigate reconnect state",
+      },
+    });
+    await harness.drain();
+
+    const progressChild = await waitForThread(
+      harness.readModel,
+      (entry) => entry.session?.status === "running",
+      2000,
+      asThreadId("subagent:thread-1:progress-first"),
+    );
+    expect(progressChild.title).toBe("Investigate reconnect state");
+    expect(progressChild.agentRole).toBeNull();
+
+    harness.emit({
+      type: "task.completed",
+      eventId: asEventId("evt-task-completed-first"),
+      provider: ProviderDriverKind.make("claude"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      payload: {
+        taskId: "completed-first",
+        status: "failed",
+      },
+    });
+    await harness.drain();
+
+    const failedChild = await waitForThread(
+      harness.readModel,
+      (entry) => entry.session?.status === "error",
+      2000,
+      asThreadId("subagent:thread-1:completed-first"),
+    );
+    expect(failedChild.title).toBe("Subagent completed-first");
+    expect(failedChild.activities.map((activity) => activity.id)).toEqual([
+      "child:evt-task-completed-first",
+    ]);
+  });
+
+  it("nests task children under materialized parents and falls back to root when missing", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+
+    harness.emit({
+      type: "task.started",
+      eventId: asEventId("evt-task-parent"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      payload: {
+        taskId: "agent-parent",
+        parentTaskId: null,
+        description: "Parent agent",
+        taskType: "spawnAgent",
+      },
+    });
+    await harness.drain();
+    harness.emit({
+      type: "task.started",
+      eventId: asEventId("evt-task-grandchild"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      payload: {
+        taskId: "agent-child",
+        parentTaskId: "agent-parent",
+        description: "Child agent",
+        taskType: "spawnAgent",
+      },
+    });
+    harness.emit({
+      type: "task.started",
+      eventId: asEventId("evt-task-fallback"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      payload: {
+        taskId: "agent-fallback",
+        parentTaskId: "missing-agent",
+        description: "Fallback agent",
+        taskType: "spawnAgent",
+      },
+    });
+    await harness.drain();
+
+    const snapshot = await harness.readModel();
+    expect(
+      snapshot.threads.find((entry) => entry.id === "subagent:thread-1:agent-child")
+        ?.parentThreadId,
+    ).toBe(asThreadId("subagent:thread-1:agent-parent"));
+    expect(
+      snapshot.threads.find((entry) => entry.id === "subagent:thread-1:agent-fallback")
+        ?.parentThreadId,
+    ).toBe(asThreadId("thread-1"));
+  });
+
+  it("projects interrupted task progress as resumable child session state", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const childThreadId = asThreadId("subagent:thread-1:agent-resumable");
+
+    harness.emit({
+      type: "task.progress",
+      eventId: asEventId("evt-task-interrupted"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      payload: {
+        taskId: "agent-resumable",
+        parentTaskId: null,
+        description: "Paused",
+        phase: "interrupted",
+      },
+    });
+    await harness.drain();
+    expect(
+      (await harness.readModel()).threads.find((entry) => entry.id === childThreadId)?.session
+        ?.status,
+    ).toBe("interrupted");
+
+    harness.emit({
+      type: "task.progress",
+      eventId: asEventId("evt-task-running-again"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      payload: {
+        taskId: "agent-resumable",
+        parentTaskId: null,
+        description: "Resumed",
+        phase: "running",
+      },
+    });
+    await harness.drain();
+    expect(
+      (await harness.readModel()).threads.find((entry) => entry.id === childThreadId)?.session
+        ?.status,
+    ).toBe("running");
+  });
+
+  it("ignores task events whose parent thread cannot be resolved", async () => {
+    const harness = await createHarness();
+
+    harness.emit({
+      type: "task.started",
+      eventId: asEventId("evt-task-missing-parent"),
+      provider: ProviderDriverKind.make("claude"),
+      createdAt: "2026-01-01T00:00:00.000Z",
+      threadId: asThreadId("missing-parent"),
+      payload: {
+        taskId: "orphan",
+        taskType: "review",
+      },
+    });
+    await harness.drain();
+
+    const snapshot = await harness.readModel();
+    expect(snapshot.threads.some((entry) => entry.id === "subagent:missing-parent:orphan")).toBe(
+      false,
+    );
+    expect(snapshot.threads.find((entry) => entry.id === "thread-1")?.activities).toEqual([]);
   });
 
   it("projects structured user input request and resolution as thread activities", async () => {

@@ -284,6 +284,7 @@ validationLayer("CodexAdapterLive validation", (it) => {
         serviceTier: "priority",
         threadId: asThreadId("thread-1"),
         runtimeMode: "full-access",
+        appServerArgs: ["--enable", "multi_agent"],
       });
     }),
   );
@@ -447,7 +448,475 @@ function startLifecycleRuntime() {
   });
 }
 
+type TestCollabAgentStatus =
+  | "pendingInit"
+  | "running"
+  | "interrupted"
+  | "completed"
+  | "errored"
+  | "shutdown"
+  | "notFound";
+
+function collabLifecycleEvent(input: {
+  readonly id: string;
+  readonly method: "item/started" | "item/completed";
+  readonly itemStatus?: "inProgress" | "completed" | "failed";
+  readonly prompt?: string | null;
+  readonly senderThreadId?: string;
+  readonly agentsStates: Record<
+    string,
+    { readonly message?: string | null; readonly status: TestCollabAgentStatus }
+  >;
+}): ProviderEvent {
+  const timestamp =
+    input.method === "item/started"
+      ? { startedAtMs: 1_778_000_000_000 }
+      : { completedAtMs: 1_778_000_000_000 };
+  return {
+    id: asEventId(`evt-${input.id}`),
+    kind: "notification",
+    provider: ProviderDriverKind.make("codex"),
+    createdAt: "2026-01-01T00:00:00.000Z",
+    method: input.method,
+    threadId: asThreadId("thread-1"),
+    turnId: asTurnId("turn-1"),
+    itemId: asItemId(input.id),
+    payload: {
+      ...timestamp,
+      threadId: "thread-1",
+      turnId: "turn-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: input.id,
+        tool: "spawnAgent",
+        senderThreadId: input.senderThreadId ?? "thread-1",
+        receiverThreadIds: Object.keys(input.agentsStates),
+        status: input.itemStatus ?? "completed",
+        ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+        agentsStates: input.agentsStates,
+      },
+    },
+  };
+}
+
+function childLifecycleEvent(input: {
+  readonly id: string;
+  readonly childConversationId: string;
+  readonly method: "turn/started" | "turn/completed" | "item/completed";
+  readonly turnStatus?: "completed" | "failed";
+  readonly answer?: string;
+}): ProviderEvent & { readonly childConversationId: string } {
+  const turnId = `turn-${input.id}`;
+  const payload =
+    input.method === "item/completed"
+      ? {
+          completedAtMs: 1_778_000_000_000,
+          threadId: input.childConversationId,
+          turnId,
+          item: {
+            type: "agentMessage" as const,
+            id: input.id,
+            text: input.answer ?? "",
+            phase: "final_answer" as const,
+          },
+        }
+      : {
+          threadId: input.childConversationId,
+          turn: {
+            id: turnId,
+            items: [],
+            status: input.method === "turn/started" ? ("inProgress" as const) : input.turnStatus,
+            error: null,
+          },
+        };
+  return {
+    id: asEventId(`evt-${input.id}`),
+    kind: "notification",
+    provider: ProviderDriverKind.make("codex"),
+    createdAt: "2026-01-01T00:00:00.000Z",
+    method: input.method,
+    threadId: asThreadId("thread-1"),
+    turnId: asTurnId("parent-turn"),
+    ...(input.method === "item/completed" ? { itemId: asItemId(input.id) } : {}),
+    childConversationId: input.childConversationId,
+    payload,
+  };
+}
+
 lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
+  it.effect("maps captured child notifications without parent transcript items", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 7)).pipe(
+        Effect.forkChild,
+      );
+
+      yield* runtime.emit({
+        id: asEventId("evt-subagent-captured"),
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: "2026-01-01T00:00:00.000Z",
+        method: "item/completed",
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("parent-turn"),
+        itemId: asItemId("subagent-captured"),
+        payload: {
+          completedAtMs: 1_778_000_000_000,
+          threadId: "thread-1",
+          turnId: "parent-turn",
+          item: {
+            type: "subAgentActivity",
+            id: "subagent-captured",
+            agentPath: "/root/status_probe",
+            agentThreadId: "agent-captured",
+            kind: "started",
+          },
+        },
+      });
+      yield* runtime.emit(
+        childLifecycleEvent({
+          id: "child-started",
+          childConversationId: "agent-captured",
+          method: "turn/started",
+        }),
+      );
+      yield* runtime.emit(
+        childLifecycleEvent({
+          id: "child-answer",
+          childConversationId: "agent-captured",
+          method: "item/completed",
+          answer: `  ${"answer ".repeat(100)}  `,
+        }),
+      );
+      yield* runtime.emit(
+        childLifecycleEvent({
+          id: "child-completed",
+          childConversationId: "agent-captured",
+          method: "turn/completed",
+          turnStatus: "completed",
+        }),
+      );
+      yield* runtime.emit(
+        childLifecycleEvent({
+          id: "child-resumed",
+          childConversationId: "agent-captured",
+          method: "turn/started",
+        }),
+      );
+      yield* runtime.emit(
+        childLifecycleEvent({
+          id: "child-failed",
+          childConversationId: "agent-captured",
+          method: "turn/completed",
+          turnStatus: "failed",
+        }),
+      );
+      yield* runtime.emit(
+        collabLifecycleEvent({
+          id: "empty-agent-states",
+          method: "item/completed",
+          agentsStates: {},
+        }),
+      );
+
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      NodeAssert.deepStrictEqual(
+        events.map((event) => event.type),
+        [
+          "task.started",
+          "task.progress",
+          "task.progress",
+          "task.completed",
+          "task.started",
+          "task.completed",
+          "item.completed",
+        ],
+      );
+      const started = events[0];
+      NodeAssert.equal(started?.type, "task.started");
+      if (started?.type === "task.started") {
+        NodeAssert.equal(started.payload.taskId, "agent-captured");
+        NodeAssert.equal(started.payload.description, "status_probe");
+        NodeAssert.equal(started.payload.taskType, "subagent");
+        NodeAssert.equal(started.payload.parentTaskId, null);
+      }
+      const running = events[1];
+      NodeAssert.equal(running?.type, "task.progress");
+      if (running?.type === "task.progress") {
+        NodeAssert.equal(running.payload.phase, "running");
+        NodeAssert.equal(running.payload.description, "status_probe");
+      }
+      const answer = events[2];
+      NodeAssert.equal(answer?.type, "task.progress");
+      if (answer?.type === "task.progress") {
+        NodeAssert.equal(answer.payload.description.length, 500);
+        NodeAssert.match(answer.payload.description, /^answer/);
+      }
+      NodeAssert.equal(events[3]?.type, "task.completed");
+      if (events[3]?.type === "task.completed") {
+        NodeAssert.equal(events[3].payload.status, "completed");
+      }
+      NodeAssert.equal(events[4]?.type, "task.started");
+      NodeAssert.equal(events[5]?.type, "task.completed");
+      if (events[5]?.type === "task.completed") {
+        NodeAssert.equal(events[5].payload.status, "failed");
+      }
+    }),
+  );
+
+  it.effect("harvests agent paths for titles and attributes known recursive parents", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 5)).pipe(
+        Effect.forkChild,
+      );
+
+      yield* runtime.emit({
+        id: asEventId("evt-subagent-path"),
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: "2026-01-01T00:00:00.000Z",
+        method: "item/completed",
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-1"),
+        itemId: asItemId("subagent-path"),
+        payload: {
+          completedAtMs: 1_778_000_000_000,
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: {
+            type: "subAgentActivity",
+            id: "subagent-path",
+            agentPath: "/root/task5_status_review",
+            agentThreadId: "agent-parent",
+            kind: "started",
+          },
+        },
+      });
+      yield* runtime.emit(
+        collabLifecycleEvent({
+          id: "collab-parent",
+          method: "item/started",
+          prompt: "Fallback parent prompt",
+          agentsStates: { "agent-parent": { status: "running" } },
+        }),
+      );
+      yield* runtime.emit(
+        collabLifecycleEvent({
+          id: "collab-child",
+          method: "item/started",
+          senderThreadId: "agent-parent",
+          agentsStates: { "agent-child": { status: "running" } },
+        }),
+      );
+
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      const tasks = events.filter((event) => event.type === "task.started");
+      NodeAssert.equal(tasks.length, 2);
+      NodeAssert.equal(tasks[0]?.payload.description, "task5_status_review");
+      NodeAssert.equal(tasks[0]?.payload.parentTaskId, null);
+      NodeAssert.equal(tasks[1]?.payload.parentTaskId, "agent-parent");
+    }),
+  );
+
+  it.effect(
+    "uses null parents for unknown senders and maps interrupted progress as resumable",
+    () =>
+      Effect.gen(function* () {
+        const { adapter, runtime } = yield* startLifecycleRuntime();
+        const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 6)).pipe(
+          Effect.forkChild,
+        );
+
+        yield* runtime.emit(
+          collabLifecycleEvent({
+            id: "collab-unknown-parent",
+            method: "item/started",
+            senderThreadId: "unknown-agent",
+            agentsStates: { "agent-resumable": { status: "running" } },
+          }),
+        );
+        yield* runtime.emit(
+          collabLifecycleEvent({
+            id: "collab-interrupted",
+            method: "item/completed",
+            agentsStates: { "agent-resumable": { status: "interrupted" } },
+          }),
+        );
+        yield* runtime.emit(
+          collabLifecycleEvent({
+            id: "collab-running-again",
+            method: "item/completed",
+            agentsStates: { "agent-resumable": { status: "running" } },
+          }),
+        );
+
+        const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+        const tasks = events.filter(
+          (event) => event.type === "task.started" || event.type === "task.progress",
+        );
+        NodeAssert.equal(tasks[0]?.payload.parentTaskId, null);
+        NodeAssert.equal(tasks[1]?.type, "task.progress");
+        NodeAssert.equal(tasks[1]?.payload.phase, "interrupted");
+        NodeAssert.equal(tasks[2]?.type, "task.progress");
+        NodeAssert.equal(tasks[2]?.payload.phase, "running");
+      }),
+  );
+
+  it.effect("starts a task for a newly observed pending collaboration agent", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 2)).pipe(
+        Effect.forkChild,
+      );
+
+      yield* runtime.emit({
+        id: asEventId("evt-collab-started"),
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: "2026-01-01T00:00:00.000Z",
+        method: "item/started",
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-1"),
+        itemId: asItemId("collab_1"),
+        payload: {
+          startedAtMs: 1_778_000_000_000,
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: {
+            type: "collabAgentToolCall",
+            id: "collab_1",
+            tool: "spawnAgent",
+            senderThreadId: "thread-1",
+            receiverThreadIds: ["agent-thread-1"],
+            status: "inProgress",
+            prompt: "Review the adapter",
+            agentsStates: {
+              "agent-thread-1": { status: "pendingInit" },
+            },
+          },
+        },
+      });
+
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      NodeAssert.equal(events[0]?.type, "item.started");
+      NodeAssert.equal(events[1]?.type, "task.started");
+      if (events[1]?.type === "task.started") {
+        NodeAssert.equal(events[1].payload.taskId, "agent-thread-1");
+        NodeAssert.equal(events[1].payload.description, "Review the adapter");
+        NodeAssert.equal(events[1].payload.taskType, "spawnAgent");
+      }
+    }),
+  );
+
+  it.effect("progresses and completes each collaboration agent only once", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 7)).pipe(
+        Effect.forkChild,
+      );
+
+      yield* runtime.emit(
+        collabLifecycleEvent({
+          id: "collab-seen-1",
+          method: "item/started",
+          prompt: "Inspect lifecycle",
+          agentsStates: { "agent-stable": { status: "pendingInit" } },
+        }),
+      );
+      yield* runtime.emit(
+        collabLifecycleEvent({
+          id: "collab-seen-2",
+          method: "item/completed",
+          agentsStates: { "agent-stable": { message: "Still working", status: "running" } },
+        }),
+      );
+      yield* runtime.emit(
+        collabLifecycleEvent({
+          id: "collab-seen-3",
+          method: "item/completed",
+          agentsStates: { "agent-stable": { status: "completed" } },
+        }),
+      );
+      yield* runtime.emit(
+        collabLifecycleEvent({
+          id: "collab-seen-4",
+          method: "item/started",
+          agentsStates: { "agent-stable": { status: "running" } },
+        }),
+      );
+
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      const taskEvents = events.filter(
+        (event) =>
+          event.type === "task.started" ||
+          event.type === "task.progress" ||
+          event.type === "task.completed",
+      );
+      NodeAssert.deepStrictEqual(
+        taskEvents.map((event) => event.type),
+        ["task.started", "task.progress", "task.completed"],
+      );
+      NodeAssert.ok(taskEvents.every((event) => event.payload.taskId === "agent-stable"));
+      const progress = taskEvents[1];
+      NodeAssert.equal(progress?.type, "task.progress");
+      if (progress?.type === "task.progress") {
+        NodeAssert.equal(progress.payload.description, "Still working");
+      }
+      const completed = taskEvents[2];
+      NodeAssert.equal(completed?.type, "task.completed");
+      if (completed?.type === "task.completed") {
+        NodeAssert.equal(completed.payload.status, "completed");
+      }
+    }),
+  );
+
+  it.effect("maps multi-agent terminal failures and non-empty description fallbacks", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 4)).pipe(
+        Effect.forkChild,
+      );
+
+      yield* runtime.emit(
+        collabLifecycleEvent({
+          id: "collab-multi",
+          method: "item/completed",
+          prompt: null,
+          agentsStates: {
+            "agent-failed": { status: "errored" },
+            "agent-fallback": { message: "", status: "running" },
+            "agent-message": { message: "  Analyze output  ", status: "interrupted" },
+          },
+        }),
+      );
+
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      const taskEvents = events.filter(
+        (event) =>
+          event.type === "task.started" ||
+          event.type === "task.progress" ||
+          event.type === "task.completed",
+      );
+      NodeAssert.equal(taskEvents.length, 3);
+      const failed = taskEvents.find((event) => event.payload.taskId === "agent-failed");
+      NodeAssert.equal(failed?.type, "task.completed");
+      if (failed?.type === "task.completed") {
+        NodeAssert.equal(failed.payload.status, "failed");
+      }
+      const fallback = taskEvents.find((event) => event.payload.taskId === "agent-fallback");
+      NodeAssert.equal(fallback?.type, "task.started");
+      if (fallback?.type === "task.started") {
+        NodeAssert.equal(fallback.payload.description, "Agent agent-fallback");
+      }
+      const message = taskEvents.find((event) => event.payload.taskId === "agent-message");
+      NodeAssert.equal(message?.type, "task.started");
+      if (message?.type === "task.started") {
+        NodeAssert.equal(message.payload.description, "Analyze output");
+      }
+    }),
+  );
+
   it.effect("maps completed agent message items to canonical item.completed events", () =>
     Effect.gen(function* () {
       const { adapter, runtime } = yield* startLifecycleRuntime();
@@ -488,6 +957,76 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       NodeAssert.equal(firstEvent.value.itemId, "msg_1");
       NodeAssert.equal(firstEvent.value.turnId, "turn-1");
       NodeAssert.equal(firstEvent.value.payload.itemType, "assistant_message");
+    }),
+  );
+
+  it.effect("does not emit task events for dynamic or MCP tool calls", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 3)).pipe(
+        Effect.forkChild,
+      );
+
+      yield* runtime.emit({
+        id: asEventId("evt-dynamic-complete"),
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: "2026-01-01T00:00:00.000Z",
+        method: "item/completed",
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-1"),
+        itemId: asItemId("dynamic_1"),
+        payload: {
+          completedAtMs: 1_778_000_000_000,
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: {
+            type: "dynamicToolCall",
+            id: "dynamic_1",
+            tool: "lookup",
+            arguments: {},
+            status: "completed",
+            success: true,
+          },
+        },
+      });
+      yield* runtime.emit({
+        id: asEventId("evt-mcp-no-task"),
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: "2026-01-01T00:00:00.000Z",
+        method: "item/completed",
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-1"),
+        itemId: asItemId("mcp_no_task"),
+        payload: {
+          completedAtMs: 1_778_000_000_000,
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: {
+            type: "mcpToolCall",
+            id: "mcp_no_task",
+            server: "t3-code",
+            tool: "preview_status",
+            arguments: {},
+            status: "completed",
+          },
+        },
+      });
+      yield* runtime.emit({
+        id: asEventId("evt-session-ready-sentinel"),
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: "2026-01-01T00:00:00.000Z",
+        method: "session/ready",
+        threadId: asThreadId("thread-1"),
+      });
+
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      NodeAssert.deepStrictEqual(
+        events.map((event) => event.type),
+        ["item.completed", "item.completed", "session.state.changed"],
+      );
     }),
   );
 

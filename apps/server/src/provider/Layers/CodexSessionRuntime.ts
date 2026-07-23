@@ -596,6 +596,11 @@ function rememberCollabReceiverTurns(
     return;
   }
 
+  if (notification.params.item.type === "subAgentActivity") {
+    collabReceiverTurns.set(notification.params.item.agentThreadId, parentTurnId);
+    return;
+  }
+
   if (notification.params.item.type !== "collabAgentToolCall") {
     return;
   }
@@ -605,23 +610,47 @@ function rememberCollabReceiverTurns(
   }
 }
 
-function shouldSuppressChildConversationNotification(
-  method: CodexRpc.ServerNotificationMethod,
+function shouldForwardChildConversationNotification(
+  notification: CodexServerNotification,
 ): boolean {
+  if (notification.method === "turn/started" || notification.method === "turn/completed") {
+    return true;
+  }
   return (
-    method === "thread/started" ||
-    method === "thread/status/changed" ||
-    method === "thread/archived" ||
-    method === "thread/unarchived" ||
-    method === "thread/closed" ||
-    method === "thread/compacted" ||
-    method === "thread/name/updated" ||
-    method === "thread/tokenUsage/updated" ||
-    method === "turn/started" ||
-    method === "turn/completed" ||
-    method === "turn/plan/updated" ||
-    method === "item/plan/delta"
+    notification.method === "item/completed" &&
+    (notification.params.item.type === "agentMessage" ||
+      notification.params.item.type === "subAgentActivity")
   );
+}
+
+export interface CodexNotificationRoute {
+  readonly suppress: boolean;
+  readonly childConversationId: string | undefined;
+  readonly turnId: TurnId | undefined;
+}
+
+export function routeCodexNotification(
+  collabReceiverTurns: Map<string, TurnId>,
+  notification: CodexServerNotification,
+  notificationTurnId: TurnId | undefined,
+): CodexNotificationRoute {
+  const providerConversationId = readNotificationThreadId(notification);
+  const childParentTurnId = providerConversationId
+    ? collabReceiverTurns.get(providerConversationId)
+    : undefined;
+
+  rememberCollabReceiverTurns(
+    collabReceiverTurns,
+    notification,
+    childParentTurnId ?? notificationTurnId,
+  );
+
+  return {
+    suppress:
+      childParentTurnId !== undefined && !shouldForwardChildConversationNotification(notification),
+    childConversationId: childParentTurnId ? providerConversationId : undefined,
+    turnId: childParentTurnId ?? notificationTurnId,
+  };
 }
 
 function toCodexUserInputAnswer(
@@ -779,7 +808,11 @@ export const makeCodexSessionRuntime = (
     const sessionRef = yield* Ref.make<ProviderSession>(initialSession);
     const offerEvent = (event: ProviderEvent) => Queue.offer(events, event).pipe(Effect.asVoid);
 
-    const emitEvent = (event: Omit<ProviderEvent, "id" | "provider" | "createdAt">) =>
+    const emitEvent = (
+      event: Omit<ProviderEvent, "id" | "provider" | "createdAt"> & {
+        readonly childConversationId?: string;
+      },
+    ) =>
       Effect.gen(function* () {
         const id = yield* randomUUIDv4("provider-event");
         return yield* offerEvent({
@@ -825,25 +858,18 @@ export const makeCodexSessionRuntime = (
     const handleRawNotification = (notification: CodexServerNotification) =>
       Effect.gen(function* () {
         const payload = notification.params;
-        const route = readRouteFields(notification);
+        const routeFields = readRouteFields(notification);
         const collabReceiverTurns = yield* Ref.get(collabReceiverTurnsRef);
-        const childParentTurnId = (() => {
-          const providerConversationId = readNotificationThreadId(notification);
-          return providerConversationId
-            ? collabReceiverTurns.get(providerConversationId)
-            : undefined;
-        })();
-
-        rememberCollabReceiverTurns(collabReceiverTurns, notification, route.turnId);
-        if (childParentTurnId && shouldSuppressChildConversationNotification(notification.method)) {
+        const route = routeCodexNotification(collabReceiverTurns, notification, routeFields.turnId);
+        if (route.suppress) {
           yield* Ref.set(collabReceiverTurnsRef, collabReceiverTurns);
           return;
         }
 
         let requestId: ApprovalRequestId | undefined;
         let requestKind: ProviderRequestKind | undefined;
-        let turnId = childParentTurnId ?? route.turnId;
-        let itemId = route.itemId;
+        let turnId = route.turnId;
+        let itemId = routeFields.itemId;
 
         if (notification.method === "serverRequest/resolved") {
           const rawRequestId =
@@ -873,6 +899,7 @@ export const makeCodexSessionRuntime = (
           method: notification.method,
           ...(turnId ? { turnId } : {}),
           ...(itemId ? { itemId } : {}),
+          ...(route.childConversationId ? { childConversationId: route.childConversationId } : {}),
           ...(requestId ? { requestId } : {}),
           ...(requestKind ? { requestKind } : {}),
           ...(notification.method === "item/agentMessage/delta"

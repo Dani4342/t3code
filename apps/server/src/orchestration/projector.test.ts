@@ -76,6 +76,8 @@ describe("orchestration projector", () => {
       {
         id: "thread-1",
         projectId: "project-1",
+        parentThreadId: null,
+        agentRole: null,
         title: "demo",
         modelSelection: {
           instanceId: "codex",
@@ -97,6 +99,40 @@ describe("orchestration projector", () => {
         session: null,
       },
     ]);
+  });
+
+  it("folds parent and agent role from thread.created events", async () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    const next = await Effect.runPromise(
+      projectEvent(
+        createEmptyReadModel(now),
+        makeEvent({
+          sequence: 1,
+          type: "thread.created",
+          aggregateKind: "thread",
+          aggregateId: "thread-child",
+          occurredAt: now,
+          commandId: "cmd-thread-create-child",
+          payload: {
+            threadId: "thread-child",
+            projectId: "project-1",
+            parentThreadId: "thread-parent",
+            agentRole: "reviewer",
+            title: "child",
+            modelSelection: { instanceId: "codex", model: "gpt-5-codex" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        }),
+      ),
+    );
+
+    expect(next.threads[0]?.parentThreadId).toBe("thread-parent");
+    expect(next.threads[0]?.agentRole).toBe("reviewer");
   });
 
   it("fails when event payload cannot be decoded by runtime schema", async () => {

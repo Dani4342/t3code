@@ -24,6 +24,8 @@ function makeThread(
     Pick<EnvironmentThreadShell, "environmentId" | "id" | "projectId" | "title" | "modelSelection">,
 ): EnvironmentThreadShell {
   return {
+    parentThreadId: null,
+    agentRole: null,
     runtimeMode: "full-access",
     interactionMode: "default",
     branch: null,

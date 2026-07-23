@@ -4821,6 +4821,8 @@ function ChatViewContent(props: ChatViewProps) {
       input: {
         threadId: nextThreadId,
         projectId: activeProject.id,
+        parentThreadId: null,
+        agentRole: null,
         title: nextThreadTitle,
         modelSelection: nextThreadModelSelection,
         runtimeMode,

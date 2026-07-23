@@ -59,6 +59,8 @@ const seedReadModel = Effect.gen(function* () {
     payload: {
       threadId: asThreadId("thread-delete-1"),
       projectId: asProjectId("project-delete"),
+      parentThreadId: null,
+      agentRole: null,
       title: "Thread Delete 1",
       modelSelection: {
         instanceId: ProviderInstanceId.make("codex"),
@@ -87,6 +89,8 @@ const seedReadModel = Effect.gen(function* () {
     payload: {
       threadId: asThreadId("thread-delete-2"),
       projectId: asProjectId("project-delete"),
+      parentThreadId: asThreadId("thread-delete-1"),
+      agentRole: "worker",
       title: "Thread Delete 2",
       modelSelection: {
         instanceId: ProviderInstanceId.make("codex"),
@@ -137,6 +141,159 @@ function normalizeDeleteEvent(event: PlannedEvent | ReadonlyArray<PlannedEvent>)
 }
 
 it.layer(NodeServices.layer)("decider deletion flows", (it) => {
+  it.effect("rejects creating a thread with a missing parent", () =>
+    Effect.gen(function* () {
+      const readModel = yield* seedReadModel;
+      const error = yield* Effect.flip(
+        decideOrchestrationCommand({
+          command: {
+            type: "thread.create",
+            commandId: asCommandId("cmd-thread-create-missing-parent"),
+            threadId: asThreadId("thread-child-new"),
+            projectId: asProjectId("project-delete"),
+            parentThreadId: asThreadId("thread-missing"),
+            agentRole: "worker",
+            title: "Child",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5-codex",
+            },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            branch: null,
+            worktreePath: null,
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+          readModel,
+        }),
+      );
+
+      expect(error.message).toContain("thread-missing");
+    }),
+  );
+
+  it.effect("creates a child thread with parent and agent role in the payload", () =>
+    Effect.gen(function* () {
+      const readModel = yield* seedReadModel;
+      const result = yield* decideOrchestrationCommand({
+        command: {
+          type: "thread.create",
+          commandId: asCommandId("cmd-thread-create-child"),
+          threadId: asThreadId("thread-child-new"),
+          projectId: asProjectId("project-delete"),
+          parentThreadId: asThreadId("thread-delete-1"),
+          agentRole: "reviewer",
+          title: "Child",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5-codex",
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        },
+        readModel,
+      });
+
+      expect(Array.isArray(result)).toBe(false);
+      expect(result).toMatchObject({
+        type: "thread.created",
+        payload: {
+          parentThreadId: "thread-delete-1",
+          agentRole: "reviewer",
+        },
+      });
+    }),
+  );
+
+  it.effect("deletes a child before its parent", () =>
+    Effect.gen(function* () {
+      const readModel = yield* seedReadModel;
+      const result = yield* decideOrchestrationCommand({
+        command: {
+          type: "thread.delete",
+          commandId: asCommandId("cmd-thread-delete-parent"),
+          threadId: asThreadId("thread-delete-1"),
+        },
+        readModel,
+      });
+
+      expect(normalizeDeleteEvent(result).map((event) => event.aggregateId)).toEqual([
+        "thread-delete-2",
+        "thread-delete-1",
+      ]);
+    }),
+  );
+
+  it.effect("recursively deletes grandchildren before their ancestors", () =>
+    Effect.gen(function* () {
+      const readModel = yield* seedReadModel;
+      const withGrandchild = yield* projectEvent(readModel, {
+        sequence: 4,
+        eventId: asEventId("evt-thread-create-3"),
+        aggregateKind: "thread",
+        aggregateId: asThreadId("thread-delete-3"),
+        type: "thread.created",
+        occurredAt: "2026-01-01T00:00:00.000Z",
+        commandId: asCommandId("cmd-thread-create-3"),
+        causationEventId: null,
+        correlationId: asCommandId("cmd-thread-create-3"),
+        metadata: {},
+        payload: {
+          threadId: asThreadId("thread-delete-3"),
+          projectId: asProjectId("project-delete"),
+          parentThreadId: asThreadId("thread-delete-2"),
+          agentRole: "worker",
+          title: "Thread Delete 3",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5-codex",
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      });
+      const result = yield* decideOrchestrationCommand({
+        command: {
+          type: "thread.delete",
+          commandId: asCommandId("cmd-thread-delete-parent-recursive"),
+          threadId: asThreadId("thread-delete-1"),
+        },
+        readModel: withGrandchild,
+      });
+
+      expect(normalizeDeleteEvent(result).map((event) => event.aggregateId)).toEqual([
+        "thread-delete-3",
+        "thread-delete-2",
+        "thread-delete-1",
+      ]);
+    }),
+  );
+
+  it.effect("deleting only a child leaves its parent untouched", () =>
+    Effect.gen(function* () {
+      const readModel = yield* seedReadModel;
+      const result = yield* decideOrchestrationCommand({
+        command: {
+          type: "thread.delete",
+          commandId: asCommandId("cmd-thread-delete-child"),
+          threadId: asThreadId("thread-delete-2"),
+        },
+        readModel,
+      });
+
+      expect(normalizeDeleteEvent(result).map((event) => event.aggregateId)).toEqual([
+        "thread-delete-2",
+      ]);
+    }),
+  );
+
   it.effect("rejects deleting a non-empty project without force", () =>
     Effect.gen(function* () {
       const readModel = yield* seedReadModel;
@@ -175,6 +332,11 @@ it.layer(NodeServices.layer)("decider deletion flows", (it) => {
         "thread.deleted",
         "project.deleted",
       ]);
+      expect(
+        forcedEvents
+          .filter((event) => event.type === "thread.deleted")
+          .map((event) => event.aggregateId),
+      ).toEqual(["thread-delete-2", "thread-delete-1"]);
 
       let sequentialReadModel = readModel;
       let nextSequence = readModel.snapshotSequence;
@@ -184,11 +346,6 @@ it.layer(NodeServices.layer)("decider deletion flows", (it) => {
           type: "thread.delete",
           commandId: projectDeleteCommand.commandId,
           threadId: asThreadId("thread-delete-1"),
-        },
-        {
-          type: "thread.delete",
-          commandId: projectDeleteCommand.commandId,
-          threadId: asThreadId("thread-delete-2"),
         },
         {
           type: "project.delete",

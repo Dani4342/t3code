@@ -223,6 +223,8 @@ export const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
         const createdThreadId = ThreadId.make(yield* randomUUID);
         yield* orchestrationEngine.dispatch({
           type: "thread.create",
+          parentThreadId: null,
+          agentRole: null,
           commandId: CommandId.make(yield* randomUUID),
           threadId: createdThreadId,
           projectId: nextProjectId,

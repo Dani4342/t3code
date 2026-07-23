@@ -24,6 +24,8 @@ const baseEventFields = {
 const baseThread: OrchestrationThread = {
   id: ThreadId.make("thread-1"),
   projectId: ProjectId.make("project-1"),
+  parentThreadId: null,
+  agentRole: null,
   title: "Test Thread",
   modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
   runtimeMode: "full-access",
@@ -80,6 +82,8 @@ describe("applyThreadDetailEvent", () => {
         payload: {
           threadId: ThreadId.make("thread-2"),
           projectId: ProjectId.make("project-1"),
+          parentThreadId: ThreadId.make("thread-1"),
+          agentRole: "reviewer",
           title: "New Thread",
           modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
           runtimeMode: "full-access",
@@ -96,8 +100,40 @@ describe("applyThreadDetailEvent", () => {
         expect(result.thread.id).toBe("thread-2");
         expect(result.thread.title).toBe("New Thread");
         expect(result.thread.branch).toBe("main");
+        expect(result.thread.parentThreadId).toBe("thread-1");
+        expect(result.thread.agentRole).toBe("reviewer");
         expect(result.thread.messages).toEqual([]);
         expect(result.thread.session).toBeNull();
+      }
+    });
+
+    it("defaults legacy event fields to null", () => {
+      const event = {
+        ...baseEventFields,
+        sequence: 1,
+        occurredAt: "2026-04-01T01:00:00.000Z",
+        aggregateKind: "thread",
+        aggregateId: ThreadId.make("thread-legacy"),
+        type: "thread.created",
+        payload: {
+          threadId: ThreadId.make("thread-legacy"),
+          projectId: ProjectId.make("project-1"),
+          title: "Legacy Thread",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt: "2026-04-01T01:00:00.000Z",
+          updatedAt: "2026-04-01T01:00:00.000Z",
+        },
+      } as any;
+
+      const result = applyThreadDetailEvent(baseThread, event);
+      expect(result.kind).toBe("updated");
+      if (result.kind === "updated") {
+        expect(result.thread.parentThreadId).toBeNull();
+        expect(result.thread.agentRole).toBeNull();
       }
     });
   });

@@ -181,4 +181,45 @@ describe("ProviderRuntimeEvent", () => {
     expect(parsed.payload.usage.maxTokens).toBe(200000);
     expect(parsed.payload.usage.usedTokens).toBe(31251);
   });
+
+  it("decodes legacy task lifecycle payloads with compatibility defaults", () => {
+    const started = decodeRuntimeEvent({
+      type: "task.started",
+      eventId: "event-task-started-legacy",
+      provider: "claudeAgent",
+      createdAt: "2026-02-28T00:00:05.000Z",
+      threadId: "thread-1",
+      payload: {
+        taskId: "task-1",
+        description: "Review compatibility",
+      },
+    });
+    const progress = decodeRuntimeEvent({
+      type: "task.progress",
+      eventId: "event-task-progress-legacy",
+      provider: "claudeAgent",
+      createdAt: "2026-02-28T00:00:06.000Z",
+      threadId: "thread-1",
+      payload: {
+        taskId: "task-1",
+        description: "Still reviewing",
+      },
+    });
+    const completed = decodeRuntimeEvent({
+      type: "task.completed",
+      eventId: "event-task-completed-legacy",
+      provider: "claudeAgent",
+      createdAt: "2026-02-28T00:00:07.000Z",
+      threadId: "thread-1",
+      payload: {
+        taskId: "task-1",
+        status: "completed",
+      },
+    });
+
+    expect(started.type === "task.started" && started.payload.parentTaskId).toBeNull();
+    expect(progress.type === "task.progress" && progress.payload.parentTaskId).toBeNull();
+    expect(progress.type === "task.progress" && progress.payload.phase).toBe("running");
+    expect(completed.type === "task.completed" && completed.payload.parentTaskId).toBeNull();
+  });
 });

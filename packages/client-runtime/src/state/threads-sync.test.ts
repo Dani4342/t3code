@@ -55,6 +55,8 @@ const PREPARED: PreparedConnection = {
 const BASE_THREAD: OrchestrationThread = {
   id: THREAD_ID,
   projectId: ProjectId.make("project-1"),
+  parentThreadId: null,
+  agentRole: null,
   title: "Cached thread",
   modelSelection: {
     instanceId: ProviderInstanceId.make("codex"),

@@ -20,6 +20,7 @@ import {
   type ProviderUserInputAnswers,
   RuntimeItemId,
   RuntimeRequestId,
+  RuntimeTaskId,
   ProviderApprovalDecision,
   ThreadId,
   ProviderSendTurnInput,
@@ -125,6 +126,13 @@ type CodexLifecycleItem =
   | EffectCodexSchema.V2ItemStartedNotification["item"]
   | EffectCodexSchema.V2ItemCompletedNotification["item"];
 
+interface CodexCollabAgentState {
+  readonly seenAgents: Set<string>;
+  readonly terminalAgents: Set<string>;
+  readonly agentPaths: Map<string, string>;
+  readonly agentParents: Map<string, string>;
+}
+
 type CodexToolUserInputQuestion =
   | EffectCodexSchema.ServerRequest__ToolRequestUserInputQuestion
   | EffectCodexSchema.ToolRequestUserInputParams__ToolRequestUserInputQuestion;
@@ -144,6 +152,22 @@ function readPayload<A>(
 function trimText(value: string | undefined | null): string | undefined {
   const trimmed = value?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : undefined;
+}
+
+function agentPathTail(path: string | undefined): string | undefined {
+  return path?.split("/").filter(Boolean).at(-1);
+}
+
+function childConversationId(event: ProviderEvent): string | undefined {
+  if (!("childConversationId" in event)) {
+    return undefined;
+  }
+  return typeof event.childConversationId === "string" ? event.childConversationId : undefined;
+}
+
+function taskParentId(state: CodexCollabAgentState, agentThreadId: string): RuntimeTaskId | null {
+  const parentAgentId = state.agentParents.get(agentThreadId);
+  return parentAgentId ? RuntimeTaskId.make(parentAgentId) : null;
 }
 
 const FATAL_CODEX_STDERR_SNIPPETS = ["failed to connect to websocket"];
@@ -486,10 +510,216 @@ function mapItemLifecycle(
   };
 }
 
+function mapCollabAgentTaskEvents(
+  event: ProviderEvent,
+  canonicalThreadId: ThreadId,
+  item: CodexLifecycleItem,
+  state: CodexCollabAgentState,
+): ReadonlyArray<ProviderRuntimeEvent> {
+  if (item.type === "subAgentActivity") {
+    state.agentPaths.set(item.agentThreadId, item.agentPath);
+    const parentAgentId = childConversationId(event);
+    if (
+      parentAgentId &&
+      parentAgentId !== item.agentThreadId &&
+      state.seenAgents.has(parentAgentId)
+    ) {
+      state.agentParents.set(item.agentThreadId, parentAgentId);
+    }
+    if (item.kind !== "started" || state.seenAgents.has(item.agentThreadId)) {
+      return [];
+    }
+    state.seenAgents.add(item.agentThreadId);
+    return [
+      {
+        ...runtimeEventBase(event, canonicalThreadId),
+        type: "task.started",
+        payload: {
+          taskId: RuntimeTaskId.make(item.agentThreadId),
+          parentTaskId: taskParentId(state, item.agentThreadId),
+          description: agentPathTail(item.agentPath),
+          taskType: "subagent",
+        },
+      },
+    ];
+  }
+  if (item.type !== "collabAgentToolCall") {
+    return [];
+  }
+
+  const events: Array<ProviderRuntimeEvent> = [];
+  for (const [agentThreadId, agentState] of Object.entries(item.agentsStates)) {
+    if (state.terminalAgents.has(agentThreadId)) {
+      continue;
+    }
+
+    const base = runtimeEventBase(event, canonicalThreadId);
+    const taskId = RuntimeTaskId.make(agentThreadId);
+    const fallbackParentId =
+      item.senderThreadId !== agentThreadId &&
+      (state.seenAgents.has(item.senderThreadId) ||
+        Object.hasOwn(item.agentsStates, item.senderThreadId))
+        ? item.senderThreadId
+        : undefined;
+    if (fallbackParentId) {
+      state.agentParents.set(agentThreadId, fallbackParentId);
+    }
+    const parentTaskId = taskParentId(state, agentThreadId);
+    if (
+      agentState.status === "completed" ||
+      agentState.status === "shutdown" ||
+      agentState.status === "errored" ||
+      agentState.status === "notFound"
+    ) {
+      state.terminalAgents.add(agentThreadId);
+      events.push({
+        ...base,
+        type: "task.completed",
+        payload: {
+          taskId,
+          parentTaskId,
+          status:
+            agentState.status === "completed" || agentState.status === "shutdown"
+              ? "completed"
+              : "failed",
+        },
+      });
+      continue;
+    }
+
+    const description =
+      agentPathTail(state.agentPaths.get(agentThreadId)) ??
+      trimText(agentState.message) ??
+      trimText(item.prompt) ??
+      `Agent ${agentThreadId}`;
+    if (state.seenAgents.has(agentThreadId)) {
+      events.push({
+        ...base,
+        type: "task.progress",
+        payload: {
+          taskId,
+          parentTaskId,
+          description,
+          phase: agentState.status === "interrupted" ? "interrupted" : "running",
+        },
+      });
+      continue;
+    }
+
+    state.seenAgents.add(agentThreadId);
+    events.push({
+      ...base,
+      type: "task.started",
+      payload: {
+        taskId,
+        parentTaskId,
+        description,
+        taskType: item.tool ?? "subagent",
+      },
+    });
+  }
+  return events;
+}
+
+function mapChildConversationTaskEvents(
+  event: ProviderEvent,
+  canonicalThreadId: ThreadId,
+  childId: string,
+  state: CodexCollabAgentState,
+): ReadonlyArray<ProviderRuntimeEvent> {
+  if (!state.seenAgents.has(childId)) {
+    return [];
+  }
+
+  const base = runtimeEventBase(event, canonicalThreadId);
+  const taskId = RuntimeTaskId.make(childId);
+  const parentTaskId = taskParentId(state, childId);
+  const description = agentPathTail(state.agentPaths.get(childId)) ?? "working";
+
+  if (event.method === "turn/started") {
+    if (state.terminalAgents.delete(childId)) {
+      return [
+        {
+          ...base,
+          type: "task.started",
+          payload: { taskId, parentTaskId, description, taskType: "subagent" },
+        },
+      ];
+    }
+    return [
+      {
+        ...base,
+        type: "task.progress",
+        payload: { taskId, parentTaskId, description, phase: "running" },
+      },
+    ];
+  }
+
+  if (event.method === "turn/completed") {
+    if (state.terminalAgents.has(childId)) {
+      return [];
+    }
+    const payload = readPayload(EffectCodexSchema.V2TurnCompletedNotification, event.payload);
+    if (!payload) {
+      return [];
+    }
+    state.terminalAgents.add(childId);
+    return [
+      {
+        ...base,
+        type: "task.completed",
+        payload: {
+          taskId,
+          parentTaskId,
+          status: payload.turn.status === "completed" ? "completed" : "failed",
+        },
+      },
+    ];
+  }
+
+  if (event.method === "item/completed") {
+    const payload = readPayload(EffectCodexSchema.V2ItemCompletedNotification, event.payload);
+    const item = payload?.item;
+    const answer =
+      item?.type === "agentMessage" && item.phase === "final_answer"
+        ? trimText(item.text)?.slice(0, 500)
+        : undefined;
+    return answer
+      ? [
+          {
+            ...base,
+            type: "task.progress",
+            payload: { taskId, parentTaskId, description: answer, phase: "running" },
+          },
+        ]
+      : [];
+  }
+
+  return [];
+}
+
 function mapToRuntimeEvents(
   event: ProviderEvent,
   canonicalThreadId: ThreadId,
+  collabAgentState: CodexCollabAgentState,
 ): ReadonlyArray<ProviderRuntimeEvent> {
+  const childId = childConversationId(event);
+  if (childId) {
+    const childTasks = mapChildConversationTaskEvents(
+      event,
+      canonicalThreadId,
+      childId,
+      collabAgentState,
+    );
+    if (
+      event.method !== "item/completed" ||
+      readPayload(EffectCodexSchema.V2ItemCompletedNotification, event.payload)?.item.type !==
+        "subAgentActivity"
+    ) {
+      return childTasks;
+    }
+  }
+
   if (event.kind === "error") {
     if (!event.message) {
       return [];
@@ -828,7 +1058,11 @@ function mapToRuntimeEvents(
 
   if (event.method === "item/started") {
     const started = mapItemLifecycle(event, canonicalThreadId, "item.started");
-    return started ? [started] : [];
+    const payload = readPayload(EffectCodexSchema.V2ItemStartedNotification, event.payload);
+    const tasks = payload
+      ? mapCollabAgentTaskEvents(event, canonicalThreadId, payload.item, collabAgentState)
+      : [];
+    return started ? [started, ...tasks] : tasks;
   }
 
   if (event.method === "item/completed") {
@@ -854,7 +1088,8 @@ function mapToRuntimeEvents(
       ];
     }
     const completed = mapItemLifecycle(event, canonicalThreadId, "item.completed");
-    return completed ? [completed] : [];
+    const tasks = mapCollabAgentTaskEvents(event, canonicalThreadId, item, collabAgentState);
+    return completed ? [completed, ...tasks] : tasks;
   }
 
   if (
@@ -1387,6 +1622,18 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ? getCodexServiceTierOptionValue(input.modelSelection)
             : undefined;
         const mcpSession = McpProviderSession.readMcpProviderSession(input.threadId);
+        const appServerArgs = [
+          "--enable",
+          "multi_agent",
+          ...(mcpSession
+            ? [
+                "-c",
+                `mcp_servers.t3-code.url=${mcpSession.endpoint}`,
+                "-c",
+                'mcp_servers.t3-code.bearer_token_env_var="T3_MCP_BEARER_TOKEN"',
+              ]
+            : []),
+        ];
         const runtimeInput: CodexSessionRuntimeOptions = {
           threadId: input.threadId,
           providerInstanceId: boundInstanceId,
@@ -1402,18 +1649,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ? { model: input.modelSelection.model }
             : {}),
           ...(serviceTier ? { serviceTier } : {}),
+          appServerArgs,
           ...(mcpSession
             ? {
                 environment: {
                   ...(options?.environment ?? process.env),
                   T3_MCP_BEARER_TOKEN: mcpSession.authorizationHeader.replace(/^Bearer\s+/, ""),
                 },
-                appServerArgs: [
-                  "-c",
-                  `mcp_servers.t3-code.url=${mcpSession.endpoint}`,
-                  "-c",
-                  'mcp_servers.t3-code.bearer_token_env_var="T3_MCP_BEARER_TOKEN"',
-                ],
               }
             : {}),
         };
@@ -1438,10 +1680,16 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           ),
         );
 
+        const collabAgentState: CodexCollabAgentState = {
+          seenAgents: new Set(),
+          terminalAgents: new Set(),
+          agentPaths: new Map(),
+          agentParents: new Map(),
+        };
         const eventFiber = yield* Stream.runForEach(runtime.events, (event) =>
           Effect.gen(function* () {
             yield* writeNativeEvent(event);
-            const runtimeEvents = mapToRuntimeEvents(event, event.threadId);
+            const runtimeEvents = mapToRuntimeEvents(event, event.threadId, collabAgentState);
             if (runtimeEvents.length === 0) {
               yield* Effect.logDebug("ignoring unhandled Codex provider event", {
                 method: event.method,

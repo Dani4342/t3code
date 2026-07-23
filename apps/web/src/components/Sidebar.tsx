@@ -185,11 +185,15 @@ import {
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import { useOpenAddProjectCommandPalette } from "../commandPaletteContext";
 import {
+  buildChildrenByParentId,
+  flattenChildThreadTree,
   getSidebarThreadIdsToPrewarm,
+  getVisibleThreadsForProject,
   resolveAdjacentThreadId,
   isContextMenuPointerDown,
   isTrailingDoubleClick,
   resolveProjectStatusIndicator,
+  resolveChildThreadStatusPill,
   resolveSidebarNewThreadSeedContext,
   resolveSidebarNewThreadEnvMode,
   resolveSidebarStageBadgeLabel,
@@ -888,6 +892,45 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   );
 });
 
+const SidebarChildThreadRow = memo(function SidebarChildThreadRow(props: {
+  thread: SidebarThreadSummary;
+  depth: number;
+  isActive: boolean;
+  navigateToThread: (threadRef: ScopedThreadRef) => void;
+}) {
+  const { depth, isActive, navigateToThread, thread } = props;
+  const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+  const status = resolveChildThreadStatusPill(thread);
+  const buttonRender = useMemo(() => <button type="button" />, []);
+  const handleClick = useCallback(() => {
+    navigateToThread(threadRef);
+  }, [navigateToThread, threadRef]);
+
+  return (
+    <SidebarMenuSubItem className="w-full">
+      <SidebarMenuSubButton
+        render={buttonRender}
+        size="sm"
+        isActive={isActive}
+        data-testid={`child-thread-row-${thread.id}`}
+        className="h-6 w-full translate-x-0 justify-start pr-2 text-left text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+        style={{ paddingLeft: 12 + Math.min(depth, 4) * 12 }}
+        onClick={handleClick}
+      >
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+          {status && <ThreadStatusLabel status={status} compact />}
+          <span className="min-w-0 flex-1 truncate text-[11px]">{thread.title}</span>
+          {thread.agentRole && (
+            <span className="shrink-0 truncate text-[10px] text-muted-foreground/60">
+              {thread.agentRole}
+            </span>
+          )}
+        </span>
+      </SidebarMenuSubButton>
+    </SidebarMenuSubItem>
+  );
+});
+
 interface SidebarProjectThreadListProps {
   projectKey: string;
   projectExpanded: boolean;
@@ -895,6 +938,7 @@ interface SidebarProjectThreadListProps {
   hiddenThreadStatus: ThreadStatusPill | null;
   orderedProjectThreadKeys: readonly string[];
   renderedThreads: readonly SidebarThreadSummary[];
+  childrenByParentId: ReadonlyMap<SidebarThreadSummary["id"], readonly SidebarThreadSummary[]>;
   showEmptyThreadState: boolean;
   shouldShowThreadPanel: boolean;
   isThreadListExpanded: boolean;
@@ -946,6 +990,7 @@ const SidebarProjectThreadList = memo(function SidebarProjectThreadList(
     hiddenThreadStatus,
     orderedProjectThreadKeys,
     renderedThreads,
+    childrenByParentId,
     showEmptyThreadState,
     shouldShowThreadPanel,
     isThreadListExpanded,
@@ -997,33 +1042,49 @@ const SidebarProjectThreadList = memo(function SidebarProjectThreadList(
         renderedThreads.map((thread) => {
           const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
           return (
-            <SidebarThreadRow
-              key={threadKey}
-              thread={thread}
-              projectCwd={projectCwd}
-              orderedProjectThreadKeys={orderedProjectThreadKeys}
-              isActive={activeRouteThreadKey === threadKey}
-              jumpLabel={threadJumpLabelByKey.get(threadKey) ?? null}
-              appSettingsConfirmThreadArchive={appSettingsConfirmThreadArchive}
-              renamingThreadKey={renamingThreadKey}
-              renamingTitle={renamingTitle}
-              setRenamingTitle={setRenamingTitle}
-              startThreadRename={startThreadRename}
-              renamingInputRef={renamingInputRef}
-              renamingCommittedRef={renamingCommittedRef}
-              confirmingArchiveThreadKey={confirmingArchiveThreadKey}
-              setConfirmingArchiveThreadKey={setConfirmingArchiveThreadKey}
-              confirmArchiveButtonRefs={confirmArchiveButtonRefs}
-              handleThreadClick={handleThreadClick}
-              navigateToThread={navigateToThread}
-              handleMultiSelectContextMenu={handleMultiSelectContextMenu}
-              handleThreadContextMenu={handleThreadContextMenu}
-              clearSelection={clearSelection}
-              commitRename={commitRename}
-              cancelRename={cancelRename}
-              attemptArchiveThread={attemptArchiveThread}
-              openPrLink={openPrLink}
-            />
+            <React.Fragment key={threadKey}>
+              <SidebarThreadRow
+                thread={thread}
+                projectCwd={projectCwd}
+                orderedProjectThreadKeys={orderedProjectThreadKeys}
+                isActive={activeRouteThreadKey === threadKey}
+                jumpLabel={threadJumpLabelByKey.get(threadKey) ?? null}
+                appSettingsConfirmThreadArchive={appSettingsConfirmThreadArchive}
+                renamingThreadKey={renamingThreadKey}
+                renamingTitle={renamingTitle}
+                setRenamingTitle={setRenamingTitle}
+                startThreadRename={startThreadRename}
+                renamingInputRef={renamingInputRef}
+                renamingCommittedRef={renamingCommittedRef}
+                confirmingArchiveThreadKey={confirmingArchiveThreadKey}
+                setConfirmingArchiveThreadKey={setConfirmingArchiveThreadKey}
+                confirmArchiveButtonRefs={confirmArchiveButtonRefs}
+                handleThreadClick={handleThreadClick}
+                navigateToThread={navigateToThread}
+                handleMultiSelectContextMenu={handleMultiSelectContextMenu}
+                handleThreadContextMenu={handleThreadContextMenu}
+                clearSelection={clearSelection}
+                commitRename={commitRename}
+                cancelRename={cancelRename}
+                attemptArchiveThread={attemptArchiveThread}
+                openPrLink={openPrLink}
+              />
+              {flattenChildThreadTree({
+                rootThreadId: thread.id,
+                childrenByParentId,
+              }).map(({ depth, thread: child }) => {
+                const childKey = scopedThreadKey(scopeThreadRef(child.environmentId, child.id));
+                return (
+                  <SidebarChildThreadRow
+                    key={childKey}
+                    thread={child}
+                    depth={depth}
+                    isActive={activeRouteThreadKey === childKey}
+                    navigateToThread={navigateToThread}
+                  />
+                );
+              })}
+            </React.Fragment>
           );
         })}
 
@@ -1177,6 +1238,10 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
   });
   const openPrLink = useOpenPrLink();
   const sidebarThreads = useThreadShellsForProjectRefs(project.memberProjectRefs);
+  const childrenByParentId = useMemo(
+    () => buildChildrenByParentId(sidebarThreads),
+    [sidebarThreads],
+  );
   const sidebarThreadByKey = useMemo(
     () =>
       new Map(
@@ -1192,7 +1257,16 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
   // thread-list change).
   const sidebarThreadByKeyRef = useRef(sidebarThreadByKey);
   sidebarThreadByKeyRef.current = sidebarThreadByKey;
-  const projectThreads = sidebarThreads;
+  const projectThreads = useMemo(
+    () =>
+      getVisibleThreadsForProject({
+        threads: sidebarThreads,
+        activeThreadId: undefined,
+        isThreadListExpanded: true,
+        previewLimit: sidebarThreadPreviewCount,
+      }).visibleThreads,
+    [sidebarThreadPreviewCount, sidebarThreads],
+  );
   const projectPreferenceKeys = useMemo(() => projectExpansionPreferenceKeys(project), [project]);
   const projectExpanded = useUiStateStore((state) =>
     resolveProjectExpanded(state.projectExpandedById, projectPreferenceKeys),
@@ -2315,6 +2389,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         hiddenThreadStatus={hiddenThreadStatus}
         orderedProjectThreadKeys={orderedProjectThreadKeys}
         renderedThreads={renderedThreads}
+        childrenByParentId={childrenByParentId}
         showEmptyThreadState={showEmptyThreadState}
         shouldShowThreadPanel={shouldShowThreadPanel}
         isThreadListExpanded={isThreadListExpanded}
@@ -3392,8 +3467,14 @@ export default function Sidebar() {
   }, []);
 
   const visibleThreads = useMemo(
-    () => sidebarThreads.filter((thread) => thread.archivedAt === null),
-    [sidebarThreads],
+    () =>
+      getVisibleThreadsForProject({
+        threads: sidebarThreads.filter((thread) => thread.archivedAt === null),
+        activeThreadId: undefined,
+        isThreadListExpanded: true,
+        previewLimit: sidebarThreadPreviewCount,
+      }).visibleThreads,
+    [sidebarThreadPreviewCount, sidebarThreads],
   );
   const sortedProjects = useMemo(() => {
     const sortableProjects = sidebarProjects.map((project) => ({
@@ -3430,12 +3511,17 @@ export default function Sidebar() {
   const visibleSidebarThreadKeys = useMemo(
     () =>
       sortedProjects.flatMap((project) => {
-        const projectThreads = sortThreads(
-          (threadsByProjectKey.get(project.projectKey) ?? []).filter(
-            (thread) => thread.archivedAt === null,
+        const projectThreads = getVisibleThreadsForProject({
+          threads: sortThreads(
+            (threadsByProjectKey.get(project.projectKey) ?? []).filter(
+              (thread) => thread.archivedAt === null,
+            ),
+            sidebarThreadSortOrder,
           ),
-          sidebarThreadSortOrder,
-        );
+          activeThreadId: undefined,
+          isThreadListExpanded: true,
+          previewLimit: sidebarThreadPreviewCount,
+        }).visibleThreads;
         const projectExpanded = resolveProjectExpanded(
           projectExpandedById,
           projectExpansionPreferenceKeys(project),

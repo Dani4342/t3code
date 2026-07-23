@@ -71,6 +71,8 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         INSERT INTO projection_threads (
           thread_id,
           project_id,
+          parent_thread_id,
+          agent_role,
           title,
           model_selection_json,
           runtime_mode,
@@ -89,6 +91,8 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         VALUES (
           'thread-1',
           'project-1',
+          'thread-parent',
+          'reviewer',
           'Thread 1',
           '{"provider":"codex","model":"gpt-5-codex"}',
           'full-access',
@@ -284,6 +288,8 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         {
           id: ThreadId.make("thread-1"),
           projectId: asProjectId("project-1"),
+          parentThreadId: ThreadId.make("thread-parent"),
+          agentRole: "reviewer",
           title: "Thread 1",
           modelSelection: {
             instanceId: ProviderInstanceId.make("codex"),
@@ -394,6 +400,8 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         {
           id: ThreadId.make("thread-1"),
           projectId: asProjectId("project-1"),
+          parentThreadId: ThreadId.make("thread-parent"),
+          agentRole: "reviewer",
           title: "Thread 1",
           modelSelection: {
             instanceId: ProviderInstanceId.make("codex"),

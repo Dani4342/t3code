@@ -41,6 +41,9 @@ export interface ThreadStatusPill {
     | "Working"
     | "Connecting"
     | "Completed"
+    | "Interrupted"
+    | "Failed"
+    | "Stopped"
     | "Pending Approval"
     | "Awaiting Input"
     | "Plan Ready";
@@ -55,7 +58,10 @@ const THREAD_STATUS_PRIORITY: Record<ThreadStatusPill["label"], number> = {
   Working: 3,
   Connecting: 3,
   "Plan Ready": 2,
+  Interrupted: 2,
   Completed: 1,
+  Failed: 0,
+  Stopped: 0,
 };
 
 type ThreadStatusInput = Pick<
@@ -434,6 +440,91 @@ export function resolveThreadStatusPill(input: {
   return null;
 }
 
+export function resolveChildThreadStatusPill(
+  thread: Pick<SidebarThreadSummary, "session">,
+): ThreadStatusPill | null {
+  switch (thread.session?.status) {
+    case "running":
+    case "starting":
+      return {
+        label: "Working",
+        colorClass: "text-sky-600 dark:text-sky-300/80",
+        dotClass: "bg-sky-500 dark:bg-sky-300/80",
+        pulse: true,
+      };
+    case "ready":
+      return {
+        label: "Completed",
+        colorClass: "text-emerald-600 dark:text-emerald-300/90",
+        dotClass: "bg-emerald-500 dark:bg-emerald-300/90",
+        pulse: false,
+      };
+    case "interrupted":
+      return {
+        label: "Interrupted",
+        colorClass: "text-violet-600 dark:text-violet-300/90",
+        dotClass: "bg-violet-500 dark:bg-violet-300/90",
+        pulse: false,
+      };
+    case "error":
+      return {
+        label: "Failed",
+        colorClass: "text-red-600 dark:text-red-300/90",
+        dotClass: "bg-red-500 dark:bg-red-300/90",
+        pulse: false,
+      };
+    case "stopped":
+      return {
+        label: "Stopped",
+        colorClass: "text-muted-foreground",
+        dotClass: "bg-muted-foreground/70",
+        pulse: false,
+      };
+    default:
+      return null;
+  }
+}
+
+export function buildChildrenByParentId<
+  T extends Pick<SidebarThreadSummary, "archivedAt" | "createdAt" | "parentThreadId">,
+>(threads: readonly T[]): Map<NonNullable<T["parentThreadId"]>, T[]> {
+  const childrenByParentId = new Map<NonNullable<T["parentThreadId"]>, T[]>();
+
+  for (const thread of threads) {
+    if (thread.parentThreadId === null || thread.archivedAt !== null) continue;
+    const parentThreadId = thread.parentThreadId as NonNullable<T["parentThreadId"]>;
+    const children = childrenByParentId.get(parentThreadId) ?? [];
+    children.push(thread);
+    childrenByParentId.set(parentThreadId, children);
+  }
+
+  for (const children of childrenByParentId.values()) {
+    children.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+  }
+
+  return childrenByParentId;
+}
+
+export function flattenChildThreadTree<TId, T extends { id: TId }>(input: {
+  rootThreadId: TId;
+  childrenByParentId: ReadonlyMap<TId, readonly T[]>;
+}): Array<{ thread: T; depth: number }> {
+  const rows: Array<{ thread: T; depth: number }> = [];
+  const visited = new Set<TId>([input.rootThreadId]);
+
+  const visitChildren = (parentThreadId: TId, depth: number) => {
+    for (const child of input.childrenByParentId.get(parentThreadId) ?? []) {
+      if (visited.has(child.id)) continue;
+      visited.add(child.id);
+      rows.push({ thread: child, depth });
+      visitChildren(child.id, depth + 1);
+    }
+  };
+
+  visitChildren(input.rootThreadId, 1);
+  return rows;
+}
+
 export function resolveProjectStatusIndicator(
   statuses: ReadonlyArray<ThreadStatusPill | null>,
 ): ThreadStatusPill | null {
@@ -452,7 +543,9 @@ export function resolveProjectStatusIndicator(
   return highestPriorityStatus;
 }
 
-export function getVisibleThreadsForProject<T extends Pick<Thread, "id">>(input: {
+export function getVisibleThreadsForProject<
+  T extends Pick<Thread, "id" | "parentThreadId">,
+>(input: {
   threads: readonly T[];
   activeThreadId: T["id"] | undefined;
   isThreadListExpanded: boolean;
@@ -462,7 +555,8 @@ export function getVisibleThreadsForProject<T extends Pick<Thread, "id">>(input:
   visibleThreads: T[];
   hiddenThreads: T[];
 } {
-  const { activeThreadId, isThreadListExpanded, previewLimit, threads } = input;
+  const { activeThreadId, isThreadListExpanded, previewLimit } = input;
+  const threads = input.threads.filter((thread) => thread.parentThreadId === null);
   const hasHiddenThreads = threads.length > previewLimit;
 
   if (!hasHiddenThreads || isThreadListExpanded) {

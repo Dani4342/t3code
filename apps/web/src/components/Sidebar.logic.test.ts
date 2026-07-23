@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
+  buildChildrenByParentId,
   createThreadJumpHintVisibilityController,
+  flattenChildThreadTree,
   getSidebarThreadIdsToPrewarm,
   getVisibleSidebarThreadIds,
   resolveAdjacentThreadId,
@@ -16,6 +18,7 @@ import {
   resolveSidebarNewThreadEnvMode,
   resolveSidebarStageBadgeLabel,
   resolveThreadRowClassName,
+  resolveChildThreadStatusPill,
   resolveThreadStatusPill,
   shouldClearThreadSelectionOnMouseDown,
   sortProjectsForSidebar,
@@ -668,6 +671,124 @@ describe("resolveThreadStatusPill", () => {
   });
 });
 
+describe("resolveChildThreadStatusPill", () => {
+  const makeSession = (status: NonNullable<Thread["session"]>["status"]) => ({
+    threadId: ThreadId.make("thread-child"),
+    status,
+    providerName: "Codex",
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    runtimeMode: DEFAULT_RUNTIME_MODE,
+    activeTurnId: status === "running" ? ("turn-1" as never) : null,
+    lastError: null,
+    updatedAt: "2026-03-09T10:00:00.000Z",
+  });
+
+  it.each([
+    ["running", "Working", true],
+    ["starting", "Working", true],
+    ["interrupted", "Interrupted", false],
+    ["ready", "Completed", false],
+    ["error", "Failed", false],
+    ["stopped", "Stopped", false],
+  ] as const)("maps %s child sessions to %s", (status, label, pulse) => {
+    expect(resolveChildThreadStatusPill({ session: makeSession(status) })).toMatchObject({
+      label,
+      pulse,
+    });
+  });
+
+  it("returns null when the child has no session", () => {
+    expect(resolveChildThreadStatusPill({ session: null })).toBeNull();
+  });
+});
+
+describe("buildChildrenByParentId", () => {
+  it("groups non-archived children by parent and sorts them by creation time", () => {
+    const parentOne = makeThread({ id: ThreadId.make("parent-1") });
+    const parentTwo = makeThread({ id: ThreadId.make("parent-2") });
+    const laterChild = makeThread({
+      id: ThreadId.make("child-later"),
+      parentThreadId: parentOne.id,
+      createdAt: "2026-03-09T10:02:00.000Z",
+    });
+    const earlierChild = makeThread({
+      id: ThreadId.make("child-earlier"),
+      parentThreadId: parentOne.id,
+      createdAt: "2026-03-09T10:01:00.000Z",
+    });
+    const otherChild = makeThread({
+      id: ThreadId.make("child-other"),
+      parentThreadId: parentTwo.id,
+      createdAt: "2026-03-09T10:03:00.000Z",
+    });
+    const archivedChild = makeThread({
+      id: ThreadId.make("child-archived"),
+      parentThreadId: parentOne.id,
+      archivedAt: "2026-03-09T10:04:00.000Z",
+    });
+
+    const result = buildChildrenByParentId([
+      laterChild,
+      parentOne,
+      otherChild,
+      archivedChild,
+      earlierChild,
+      parentTwo,
+    ]);
+
+    expect(result.get(parentOne.id)?.map((thread) => thread.id)).toEqual([
+      earlierChild.id,
+      laterChild.id,
+    ]);
+    expect(result.get(parentTwo.id)?.map((thread) => thread.id)).toEqual([otherChild.id]);
+    expect(result.size).toBe(2);
+  });
+
+  it("groups a grandchild under its immediate child parent", () => {
+    const root = makeThread({ id: ThreadId.make("root") });
+    const child = makeThread({
+      id: ThreadId.make("child"),
+      parentThreadId: root.id,
+    });
+    const grandchild = makeThread({
+      id: ThreadId.make("grandchild"),
+      parentThreadId: child.id,
+    });
+
+    const result = buildChildrenByParentId([root, child, grandchild]);
+
+    expect(result.get(root.id)?.map((thread) => thread.id)).toEqual([child.id]);
+    expect(result.get(child.id)?.map((thread) => thread.id)).toEqual([grandchild.id]);
+  });
+});
+
+describe("flattenChildThreadTree", () => {
+  it("stops at cycles and includes each descendant once", () => {
+    const threadA = makeThread({
+      id: ThreadId.make("thread-a"),
+      parentThreadId: ThreadId.make("thread-b"),
+    });
+    const threadB = makeThread({
+      id: ThreadId.make("thread-b"),
+      parentThreadId: threadA.id,
+    });
+    const childrenByParentId = buildChildrenByParentId([threadA, threadB]);
+
+    const renderedRows = [
+      { depth: 0, thread: threadA },
+      ...flattenChildThreadTree({
+        rootThreadId: threadA.id,
+        childrenByParentId,
+      }),
+    ];
+
+    expect(renderedRows.map(({ depth, thread }) => ({ depth, id: thread.id }))).toEqual([
+      { depth: 0, id: threadA.id },
+      { depth: 1, id: threadB.id },
+    ]);
+  });
+});
+
 describe("resolveThreadRowClassName", () => {
   it("uses the darker selected palette when a thread is both selected and active", () => {
     const className = resolveThreadRowClassName({ isActive: true, isSelected: true });
@@ -743,6 +864,26 @@ describe("resolveProjectStatusIndicator", () => {
 });
 
 describe("getVisibleThreadsForProject", () => {
+  it("filters child threads while preserving root threads", () => {
+    const root = makeThread({ id: ThreadId.make("thread-root") });
+    const child = makeThread({
+      id: ThreadId.make("thread-child"),
+      parentThreadId: root.id,
+      agentRole: "reviewer",
+    });
+
+    const result = getVisibleThreadsForProject({
+      threads: [root, child],
+      activeThreadId: child.id,
+      isThreadListExpanded: true,
+      previewLimit: 6,
+    });
+
+    expect(result.visibleThreads.map((thread) => thread.id)).toEqual([root.id]);
+    expect(result.hiddenThreads).toEqual([]);
+    expect(result.hasHiddenThreads).toBe(false);
+  });
+
   it("includes the active thread even when it falls below the folded preview", () => {
     const threads = Array.from({ length: 8 }, (_, index) =>
       makeThread({
@@ -818,6 +959,8 @@ function makeThread(overrides: Partial<Thread> = {}): Thread {
     id: ThreadId.make("thread-1"),
     environmentId: localEnvironmentId,
     projectId: ProjectId.make("project-1"),
+    parentThreadId: null,
+    agentRole: null,
     title: "Thread",
     modelSelection: {
       instanceId: ProviderInstanceId.make("codex"),
