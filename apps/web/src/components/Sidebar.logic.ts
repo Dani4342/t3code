@@ -485,6 +485,61 @@ export function resolveChildThreadStatusPill(
   }
 }
 
+export interface ChildStatusSummary {
+  total: number;
+  running: number;
+  done: number;
+  failed: number;
+  stopped: number;
+}
+
+export function summarizeChildStatuses(
+  descendants: ReadonlyArray<Pick<SidebarThreadSummary, "session">>,
+): ChildStatusSummary {
+  const summary: ChildStatusSummary = {
+    total: descendants.length,
+    running: 0,
+    done: 0,
+    failed: 0,
+    stopped: 0,
+  };
+
+  for (const descendant of descendants) {
+    switch (descendant.session?.status) {
+      case "ready":
+        summary.done++;
+        break;
+      case "error":
+        summary.failed++;
+        break;
+      case "stopped":
+        summary.stopped++;
+        break;
+      default:
+        summary.running++;
+        break;
+    }
+  }
+
+  return summary;
+}
+
+export function resolveChildTreeExpanded(input: {
+  explicit: boolean | undefined;
+  descendants: ReadonlyArray<Pick<SidebarThreadSummary, "session">>;
+}): boolean {
+  if (input.explicit !== undefined) {
+    return input.explicit;
+  }
+  return input.descendants.some(
+    (descendant) =>
+      descendant.session === null ||
+      descendant.session.status === "running" ||
+      descendant.session.status === "starting" ||
+      descendant.session.status === "interrupted",
+  );
+}
+
 export function buildChildrenByParentId<
   T extends Pick<SidebarThreadSummary, "archivedAt" | "createdAt" | "parentThreadId">,
 >(threads: readonly T[]): Map<NonNullable<T["parentThreadId"]>, T[]> {

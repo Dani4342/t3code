@@ -14,6 +14,7 @@ import {
   setDefaultAdvertisedEndpointKey,
   setProjectExpanded,
   setThreadChangedFilesExpanded,
+  setThreadChildrenExpanded,
   type UiState,
 } from "./uiStateStore";
 
@@ -131,6 +132,15 @@ describe("uiStateStore pure functions", () => {
     ).toEqual({});
   });
 
+  it("returns the same state when child expansion is unchanged", () => {
+    const next = setThreadChildrenExpanded(makeUiState(), "environment:thread-1", true);
+
+    expect(next.threadChildrenExpandedById).toEqual({
+      "environment:thread-1": true,
+    });
+    expect(setThreadChildrenExpanded(next, "environment:thread-1", true)).toBe(next);
+  });
+
   it("stores the endpoint preference by stable key", () => {
     const next = setDefaultAdvertisedEndpointKey(makeUiState(), "desktop-core:lan:http");
 
@@ -178,6 +188,15 @@ describe("parsePersistedState", () => {
         },
       },
     });
+  });
+
+  it("omits thread child expansion when the persisted field is absent", () => {
+    const parsed = parsePersistedState({
+      projectExpandedById: { logical: false },
+    });
+
+    expect(parsed.threadChildrenExpandedById).toBeUndefined();
+    expect("threadChildrenExpandedById" in parsed).toBe(false);
   });
 
   it("migrates legacy CWD project preferences into local alias keys", () => {
@@ -291,6 +310,22 @@ describe("uiStateStore persistence", () => {
           "turn-1": false,
         },
       },
+    });
+  });
+
+  it("round-trips thread child expansion through persistence", () => {
+    const state = setThreadChildrenExpanded(makeUiState(), "environment:thread-1", true);
+
+    persistState(state);
+
+    const persisted = JSON.parse(
+      localStorageStub.getItem(PERSISTED_STATE_KEY) ?? "{}",
+    ) as PersistedUiState;
+    expect(persisted.threadChildrenExpandedById).toEqual({
+      "environment:thread-1": true,
+    });
+    expect(parsePersistedState(persisted).threadChildrenExpandedById).toEqual({
+      "environment:thread-1": true,
     });
   });
 

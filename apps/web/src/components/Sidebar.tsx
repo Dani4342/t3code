@@ -194,6 +194,7 @@ import {
   isTrailingDoubleClick,
   resolveProjectStatusIndicator,
   resolveChildThreadStatusPill,
+  resolveChildTreeExpanded,
   resolveSidebarNewThreadSeedContext,
   resolveSidebarNewThreadEnvMode,
   resolveSidebarStageBadgeLabel,
@@ -202,7 +203,9 @@ import {
   orderItemsByPreferredIds,
   shouldClearThreadSelectionOnMouseDown,
   sortProjectsForSidebar,
+  summarizeChildStatuses,
   useThreadJumpHintVisibility,
+  type ChildStatusSummary,
   ThreadStatusPill,
 } from "./Sidebar.logic";
 import { sortThreads } from "../lib/threadSort";
@@ -322,6 +325,51 @@ function buildThreadJumpLabelMap(input: {
   return mapping.size > 0 ? mapping : EMPTY_THREAD_JUMP_LABELS;
 }
 
+function ChildStatusSummaryChip({ summary }: { summary: ChildStatusSummary }) {
+  const label = [
+    `${summary.total} ${summary.total === 1 ? "agent" : "agents"}`,
+    `${summary.running} running`,
+    `${summary.done} done`,
+    `${summary.failed} failed`,
+    `${summary.stopped} stopped`,
+  ].join(", ");
+
+  return (
+    <span
+      aria-label={label}
+      className="inline-flex h-4 shrink-0 items-center gap-1 rounded-full border border-border/60 bg-muted/35 px-1.5 text-[9px] tabular-nums text-muted-foreground/70"
+    >
+      <span>
+        {summary.total} {summary.total === 1 ? "agent" : "agents"}
+      </span>
+      {summary.running > 0 && (
+        <span className="inline-flex items-center gap-0.5 text-sky-600 dark:text-sky-300/80">
+          <span className="size-1 rounded-full bg-current" />
+          {summary.running}
+        </span>
+      )}
+      {summary.done > 0 && (
+        <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-300/90">
+          <span className="size-1 rounded-full bg-current" />
+          {summary.done}
+        </span>
+      )}
+      {summary.failed > 0 && (
+        <span className="inline-flex items-center gap-0.5 text-red-600 dark:text-red-300/90">
+          <span className="size-1 rounded-full bg-current" />
+          {summary.failed}
+        </span>
+      )}
+      {summary.stopped > 0 && (
+        <span className="inline-flex items-center gap-0.5">
+          <span className="size-1 rounded-full bg-current" />
+          {summary.stopped}
+        </span>
+      )}
+    </span>
+  );
+}
+
 interface SidebarThreadRowProps {
   thread: SidebarThreadSummary;
   projectCwd: string | null;
@@ -358,6 +406,10 @@ interface SidebarThreadRowProps {
   cancelRename: () => void;
   attemptArchiveThread: (threadRef: ScopedThreadRef) => Promise<void>;
   openPrLink: (event: React.MouseEvent<HTMLElement>, prUrl: string) => void;
+  childSummary?: ChildStatusSummary | null;
+  childTreeExpanded?: boolean;
+  showChildTreeToggle?: boolean;
+  toggleChildTree?: () => void;
 }
 
 export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowProps) {
@@ -384,6 +436,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     cancelRename,
     attemptArchiveThread,
     openPrLink,
+    childSummary,
+    childTreeExpanded = false,
+    showChildTreeToggle = true,
+    toggleChildTree = () => {},
     thread,
   } = props;
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
@@ -644,6 +700,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     },
     [],
   );
+  const handleChildTreeToggle = useCallback(
+    (event: React.MouseEvent<HTMLButtonElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleChildTree();
+    },
+    [toggleChildTree],
+  );
   const handleConfirmArchiveClick = useCallback(
     (event: React.MouseEvent<HTMLButtonElement>) => {
       event.preventDefault();
@@ -696,6 +760,23 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         onContextMenu={handleRowContextMenu}
       >
         <div className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
+          {childSummary && showChildTreeToggle && (
+            <button
+              type="button"
+              data-thread-selection-safe
+              aria-label={`${childTreeExpanded ? "Collapse" : "Expand"} child agents for ${thread.title}`}
+              aria-expanded={childTreeExpanded}
+              className="-ml-1 inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground/70 outline-hidden hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring"
+              onPointerDown={stopPropagationOnPointerDown}
+              onClick={handleChildTreeToggle}
+            >
+              <ChevronRightIcon
+                className={`size-3 transition-transform duration-150 ${
+                  childTreeExpanded ? "rotate-90" : ""
+                }`}
+              />
+            </button>
+          )}
           {prStatus && (
             <Tooltip>
               <TooltipTrigger
@@ -744,6 +825,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           )}
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {childSummary && !childTreeExpanded && <ChildStatusSummaryChip summary={childSummary} />}
           {discoveredPorts.length > 0 && (
             <Tooltip>
               <TooltipTrigger
@@ -897,29 +979,75 @@ const SidebarChildThreadRow = memo(function SidebarChildThreadRow(props: {
   depth: number;
   isActive: boolean;
   navigateToThread: (threadRef: ScopedThreadRef) => void;
+  childSummary: ChildStatusSummary | null;
+  childTreeExpanded: boolean;
+  showChildTreeToggle: boolean;
+  toggleChildTree: () => void;
 }) {
-  const { depth, isActive, navigateToThread, thread } = props;
+  const {
+    childSummary,
+    childTreeExpanded,
+    showChildTreeToggle,
+    depth,
+    isActive,
+    navigateToThread,
+    thread,
+    toggleChildTree,
+  } = props;
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const status = resolveChildThreadStatusPill(thread);
-  const buttonRender = useMemo(() => <button type="button" />, []);
+  const rowRender = useMemo(() => <div role="button" tabIndex={0} />, []);
   const handleClick = useCallback(() => {
     navigateToThread(threadRef);
   }, [navigateToThread, threadRef]);
+  const handleKeyDown = useCallback(
+    (event: React.KeyboardEvent) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      navigateToThread(threadRef);
+    },
+    [navigateToThread, threadRef],
+  );
+  const handleChildTreeToggle = useCallback(
+    (event: React.MouseEvent<HTMLButtonElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleChildTree();
+    },
+    [toggleChildTree],
+  );
 
   return (
     <SidebarMenuSubItem className="w-full">
       <SidebarMenuSubButton
-        render={buttonRender}
+        render={rowRender}
         size="sm"
         isActive={isActive}
         data-testid={`child-thread-row-${thread.id}`}
         className="h-6 w-full translate-x-0 justify-start pr-2 text-left text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
         style={{ paddingLeft: 12 + Math.min(depth, 4) * 12 }}
         onClick={handleClick}
+        onKeyDown={handleKeyDown}
       >
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
+          {childSummary && showChildTreeToggle && (
+            <button
+              type="button"
+              aria-label={`${childTreeExpanded ? "Collapse" : "Expand"} child agents for ${thread.title}`}
+              aria-expanded={childTreeExpanded}
+              className="-ml-1 inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground/70 outline-hidden hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring"
+              onClick={handleChildTreeToggle}
+            >
+              <ChevronRightIcon
+                className={`size-3 transition-transform duration-150 ${
+                  childTreeExpanded ? "rotate-90" : ""
+                }`}
+              />
+            </button>
+          )}
           {status && <ThreadStatusLabel status={status} compact />}
           <span className="min-w-0 flex-1 truncate text-[11px]">{thread.title}</span>
+          {childSummary && !childTreeExpanded && <ChildStatusSummaryChip summary={childSummary} />}
           {thread.agentRole && (
             <span className="shrink-0 truncate text-[10px] text-muted-foreground/60">
               {thread.agentRole}
@@ -928,6 +1056,162 @@ const SidebarChildThreadRow = memo(function SidebarChildThreadRow(props: {
         </span>
       </SidebarMenuSubButton>
     </SidebarMenuSubItem>
+  );
+});
+
+interface SidebarChildTreeProps {
+  thread: SidebarThreadSummary;
+  depth: number;
+  projectExpanded: boolean;
+  activeRouteThreadKey: string | null;
+  childrenByParentId: ReadonlyMap<SidebarThreadSummary["id"], readonly SidebarThreadSummary[]>;
+  navigateToThread: (threadRef: ScopedThreadRef) => void;
+  ancestorIds: ReadonlySet<SidebarThreadSummary["id"]>;
+}
+
+function isThreadOnActiveRoute(
+  thread: SidebarThreadSummary,
+  activeRouteThreadKey: string | null,
+  childrenByParentId: ReadonlyMap<SidebarThreadSummary["id"], readonly SidebarThreadSummary[]>,
+): boolean {
+  if (scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) === activeRouteThreadKey) {
+    return true;
+  }
+  return flattenChildThreadTree({
+    rootThreadId: thread.id,
+    childrenByParentId,
+  }).some(
+    ({ thread: descendant }) =>
+      scopedThreadKey(scopeThreadRef(descendant.environmentId, descendant.id)) ===
+      activeRouteThreadKey,
+  );
+}
+
+const SidebarChildTree = memo(function SidebarChildTree(props: SidebarChildTreeProps) {
+  const {
+    activeRouteThreadKey,
+    ancestorIds,
+    childrenByParentId,
+    depth,
+    navigateToThread,
+    projectExpanded,
+    thread,
+  } = props;
+  const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+  const descendants = flattenChildThreadTree({
+    rootThreadId: thread.id,
+    childrenByParentId,
+  }).map(({ thread: descendant }) => descendant);
+  const childSummary = descendants.length > 0 ? summarizeChildStatuses(descendants) : null;
+  const explicit = useUiStateStore((state) => state.threadChildrenExpandedById?.[threadKey]);
+  const resolvedExpanded = resolveChildTreeExpanded({ explicit, descendants });
+  const hasActiveDescendant = descendants.some(
+    (descendant) =>
+      scopedThreadKey(scopeThreadRef(descendant.environmentId, descendant.id)) ===
+      activeRouteThreadKey,
+  );
+  const childTreeExpanded =
+    descendants.length > 0 &&
+    (projectExpanded ? resolvedExpanded || hasActiveDescendant : hasActiveDescendant);
+  const toggleChildTree = useCallback(() => {
+    useUiStateStore.getState().setThreadChildrenExpanded(threadKey, !childTreeExpanded);
+  }, [childTreeExpanded, threadKey]);
+  const nextAncestorIds = new Set(ancestorIds).add(thread.id);
+
+  return (
+    <>
+      <SidebarChildThreadRow
+        thread={thread}
+        depth={depth}
+        isActive={activeRouteThreadKey === threadKey}
+        navigateToThread={navigateToThread}
+        childSummary={childSummary}
+        childTreeExpanded={childTreeExpanded}
+        showChildTreeToggle={projectExpanded || hasActiveDescendant}
+        toggleChildTree={toggleChildTree}
+      />
+      {childTreeExpanded &&
+        (childrenByParentId.get(thread.id) ?? [])
+          .filter((child) => !nextAncestorIds.has(child.id))
+          .filter(
+            (child) =>
+              projectExpanded ||
+              isThreadOnActiveRoute(child, activeRouteThreadKey, childrenByParentId),
+          )
+          .map((child) => (
+            <SidebarChildTree
+              key={scopedThreadKey(scopeThreadRef(child.environmentId, child.id))}
+              thread={child}
+              depth={depth + 1}
+              projectExpanded={projectExpanded}
+              activeRouteThreadKey={activeRouteThreadKey}
+              childrenByParentId={childrenByParentId}
+              navigateToThread={navigateToThread}
+              ancestorIds={nextAncestorIds}
+            />
+          ))}
+    </>
+  );
+});
+
+const SidebarRootThreadTree = memo(function SidebarRootThreadTree(props: {
+  rowProps: SidebarThreadRowProps;
+  projectExpanded: boolean;
+  activeRouteThreadKey: string | null;
+  childrenByParentId: ReadonlyMap<SidebarThreadSummary["id"], readonly SidebarThreadSummary[]>;
+}) {
+  const { activeRouteThreadKey, childrenByParentId, projectExpanded, rowProps } = props;
+  const { navigateToThread, thread } = rowProps;
+  const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+  const descendants = flattenChildThreadTree({
+    rootThreadId: thread.id,
+    childrenByParentId,
+  }).map(({ thread: descendant }) => descendant);
+  const childSummary = descendants.length > 0 ? summarizeChildStatuses(descendants) : null;
+  const explicit = useUiStateStore((state) => state.threadChildrenExpandedById?.[threadKey]);
+  const resolvedExpanded = resolveChildTreeExpanded({ explicit, descendants });
+  const hasActiveDescendant = descendants.some(
+    (descendant) =>
+      scopedThreadKey(scopeThreadRef(descendant.environmentId, descendant.id)) ===
+      activeRouteThreadKey,
+  );
+  const childTreeExpanded =
+    descendants.length > 0 &&
+    (projectExpanded ? resolvedExpanded || hasActiveDescendant : hasActiveDescendant);
+  const toggleChildTree = useCallback(() => {
+    useUiStateStore.getState().setThreadChildrenExpanded(threadKey, !childTreeExpanded);
+  }, [childTreeExpanded, threadKey]);
+
+  return (
+    <>
+      <SidebarThreadRow
+        {...rowProps}
+        childSummary={childSummary}
+        childTreeExpanded={childTreeExpanded}
+        showChildTreeToggle={projectExpanded || hasActiveDescendant}
+        toggleChildTree={toggleChildTree}
+      />
+      {childTreeExpanded &&
+        (childrenByParentId.get(thread.id) ?? [])
+          .filter((child) => child.id !== thread.id)
+          .filter(
+            (child) =>
+              projectExpanded ||
+              isThreadOnActiveRoute(child, activeRouteThreadKey, childrenByParentId),
+          )
+          .map((child) => (
+            <SidebarChildTree
+              key={scopedThreadKey(scopeThreadRef(child.environmentId, child.id))}
+              thread={child}
+              depth={1}
+              projectExpanded={projectExpanded}
+              activeRouteThreadKey={activeRouteThreadKey}
+              childrenByParentId={childrenByParentId}
+              navigateToThread={navigateToThread}
+              ancestorIds={new Set([thread.id])}
+            />
+          ))}
+    </>
   );
 });
 
@@ -1042,49 +1326,38 @@ const SidebarProjectThreadList = memo(function SidebarProjectThreadList(
         renderedThreads.map((thread) => {
           const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
           return (
-            <React.Fragment key={threadKey}>
-              <SidebarThreadRow
-                thread={thread}
-                projectCwd={projectCwd}
-                orderedProjectThreadKeys={orderedProjectThreadKeys}
-                isActive={activeRouteThreadKey === threadKey}
-                jumpLabel={threadJumpLabelByKey.get(threadKey) ?? null}
-                appSettingsConfirmThreadArchive={appSettingsConfirmThreadArchive}
-                renamingThreadKey={renamingThreadKey}
-                renamingTitle={renamingTitle}
-                setRenamingTitle={setRenamingTitle}
-                startThreadRename={startThreadRename}
-                renamingInputRef={renamingInputRef}
-                renamingCommittedRef={renamingCommittedRef}
-                confirmingArchiveThreadKey={confirmingArchiveThreadKey}
-                setConfirmingArchiveThreadKey={setConfirmingArchiveThreadKey}
-                confirmArchiveButtonRefs={confirmArchiveButtonRefs}
-                handleThreadClick={handleThreadClick}
-                navigateToThread={navigateToThread}
-                handleMultiSelectContextMenu={handleMultiSelectContextMenu}
-                handleThreadContextMenu={handleThreadContextMenu}
-                clearSelection={clearSelection}
-                commitRename={commitRename}
-                cancelRename={cancelRename}
-                attemptArchiveThread={attemptArchiveThread}
-                openPrLink={openPrLink}
-              />
-              {flattenChildThreadTree({
-                rootThreadId: thread.id,
-                childrenByParentId,
-              }).map(({ depth, thread: child }) => {
-                const childKey = scopedThreadKey(scopeThreadRef(child.environmentId, child.id));
-                return (
-                  <SidebarChildThreadRow
-                    key={childKey}
-                    thread={child}
-                    depth={depth}
-                    isActive={activeRouteThreadKey === childKey}
-                    navigateToThread={navigateToThread}
-                  />
-                );
-              })}
-            </React.Fragment>
+            <SidebarRootThreadTree
+              key={threadKey}
+              projectExpanded={projectExpanded}
+              activeRouteThreadKey={activeRouteThreadKey}
+              childrenByParentId={childrenByParentId}
+              rowProps={{
+                thread,
+                projectCwd,
+                orderedProjectThreadKeys,
+                isActive: activeRouteThreadKey === threadKey,
+                jumpLabel: threadJumpLabelByKey.get(threadKey) ?? null,
+                appSettingsConfirmThreadArchive,
+                renamingThreadKey,
+                renamingTitle,
+                setRenamingTitle,
+                startThreadRename,
+                renamingInputRef,
+                renamingCommittedRef,
+                confirmingArchiveThreadKey,
+                setConfirmingArchiveThreadKey,
+                confirmArchiveButtonRefs,
+                handleThreadClick,
+                navigateToThread,
+                handleMultiSelectContextMenu,
+                handleThreadContextMenu,
+                clearSelection,
+                commitRename,
+                cancelRename,
+                attemptArchiveThread,
+                openPrLink,
+              }}
+            />
           );
         })}
 
@@ -1360,13 +1633,19 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
     if (!activeThreadKey || projectExpanded) {
       return null;
     }
-    return (
-      visibleProjectThreads.find(
-        (thread) =>
-          scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) === activeThreadKey,
-      ) ?? null
-    );
-  }, [activeRouteThreadKey, projectExpanded, visibleProjectThreads]);
+    let thread = sidebarThreadByKey.get(activeThreadKey);
+    const visited = new Set<string>();
+    while (thread?.parentThreadId) {
+      const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+      if (visited.has(threadKey)) return null;
+      visited.add(threadKey);
+      thread = sidebarThreadByKey.get(
+        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.parentThreadId)),
+      );
+    }
+    if (!thread) return null;
+    return visibleProjectThreads.find((candidate) => candidate.id === thread.id) ?? null;
+  }, [activeRouteThreadKey, projectExpanded, sidebarThreadByKey, visibleProjectThreads]);
 
   const {
     hasOverflowingThreads,

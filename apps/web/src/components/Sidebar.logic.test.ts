@@ -14,11 +14,13 @@ import {
   isTrailingDoubleClick,
   orderItemsByPreferredIds,
   resolveProjectStatusIndicator,
+  resolveChildTreeExpanded,
   resolveSidebarNewThreadSeedContext,
   resolveSidebarNewThreadEnvMode,
   resolveSidebarStageBadgeLabel,
   resolveThreadRowClassName,
   resolveChildThreadStatusPill,
+  summarizeChildStatuses,
   resolveThreadStatusPill,
   shouldClearThreadSelectionOnMouseDown,
   sortProjectsForSidebar,
@@ -40,6 +42,16 @@ import {
 } from "../types";
 
 const localEnvironmentId = EnvironmentId.make("environment-local");
+const makeChildSession = (status: NonNullable<Thread["session"]>["status"]) => ({
+  threadId: ThreadId.make("thread-child"),
+  status,
+  providerName: "Codex",
+  providerInstanceId: ProviderInstanceId.make("codex"),
+  runtimeMode: DEFAULT_RUNTIME_MODE,
+  activeTurnId: status === "running" ? ("turn-1" as never) : null,
+  lastError: null,
+  updatedAt: "2026-03-09T10:00:00.000Z",
+});
 
 describe("resolveSidebarStageBadgeLabel", () => {
   it("returns Nightly for nightly primary server versions", () => {
@@ -786,6 +798,63 @@ describe("flattenChildThreadTree", () => {
       { depth: 0, id: threadA.id },
       { depth: 1, id: threadB.id },
     ]);
+  });
+});
+
+describe("summarizeChildStatuses", () => {
+  it("counts running, done, failed, and stopped descendants", () => {
+    expect(
+      summarizeChildStatuses([
+        { session: makeChildSession("running") },
+        { session: makeChildSession("starting") },
+        { session: makeChildSession("interrupted") },
+        { session: null },
+        { session: makeChildSession("ready") },
+        { session: makeChildSession("error") },
+        { session: makeChildSession("stopped") },
+      ]),
+    ).toEqual({
+      total: 7,
+      running: 4,
+      done: 1,
+      failed: 1,
+      stopped: 1,
+    });
+  });
+});
+
+describe("resolveChildTreeExpanded", () => {
+  const ready = [{ session: makeChildSession("ready") }];
+  const running = [{ session: makeChildSession("running") }];
+
+  it("lets an explicit preference override automatic expansion", () => {
+    expect(resolveChildTreeExpanded({ explicit: true, descendants: ready })).toBe(true);
+    expect(resolveChildTreeExpanded({ explicit: false, descendants: running })).toBe(false);
+  });
+
+  it("expands while any descendant is non-terminal", () => {
+    expect(
+      resolveChildTreeExpanded({
+        explicit: undefined,
+        descendants: [{ session: makeChildSession("ready") }, ...running],
+      }),
+    ).toBe(true);
+    expect(
+      resolveChildTreeExpanded({ explicit: undefined, descendants: [{ session: null }] }),
+    ).toBe(true);
+  });
+
+  it("collapses when every descendant is terminal", () => {
+    expect(
+      resolveChildTreeExpanded({
+        explicit: undefined,
+        descendants: [
+          { session: makeChildSession("ready") },
+          { session: makeChildSession("error") },
+          { session: makeChildSession("stopped") },
+        ],
+      }),
+    ).toBe(false);
   });
 });
 
